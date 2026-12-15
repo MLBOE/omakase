@@ -1431,48 +1431,48 @@ def post_review(url, headers, body, cafile, deadline, record=None, usage=None, r
     or a transport error) while RETRY_MIN_REMAINING_S of the deadline remain; raises the last error
     otherwise. Before a retry, `refit` may revise `body` (for example to a verdict-only request).
 
-    When `record` is given, each attempt appends to record["attempt_log"] one entry of fixed-vocabulary
-    telemetry, never URLs, headers, bodies or exception messages:
+    When `record` is given, each started attempt appends one entry to record["attempt_log"], and its
+    fields are set once, when the attempt ends. Fixed-vocabulary telemetry only, never URLs, headers,
+    bodies or exception messages:
       attempt: 1-based attempt number within this round;
       status: the numeric HTTP status, when a response or HTTPError carried one;
       transport: transport_category of a failure without a status, when identifiable;
       seconds: elapsed seconds of the attempt; remaining_s: seconds left before the hard deadline when
         it ended (negative values are not clamped);
-      outcome: "ok"; "retry" once the retry was actually sent; "retry not started" while it is
-        pending (left only if refitting failed); or "stop: <reason>": status not transient, retry
-        already used, under RETRY_MIN_REMAINING_S remain, hard deadline (during the attempt), hard
-        deadline before retry, retry over request byte budget, unusable response, request failed.
-    A request that cannot be built, sent or received for any other reason raises RequestFailed naming
-    only the exception class. Response request IDs and other response headers are never recorded."""
+      outcome: "ok"; "transient" (a failure eligible for the one retry); or "stop: <reason>": status
+        not transient, retry already used, under RETRY_MIN_REMAINING_S remain, hard deadline (during
+        the attempt), unusable response, request failed.
+    A transient attempt was retried exactly when the next attempt entry of the round exists. When that
+    retry could not be sent, record["retry_not_started"] says why: "over request byte budget" or
+    "hard deadline". `record["attempts"]` is the number of entries. A request that cannot be built,
+    sent or received for any other reason raises RequestFailed naming only the exception class.
+    Response request IDs and other response headers are never recorded."""
     handlers = [NoRedirect()]
     if cafile:
         handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=cafile)))
     opener = urllib.request.build_opener(*handlers)
     data = wire_bytes(body)
-    attempts = 0
     log = record.setdefault("attempt_log", []) if record is not None else []
-    pending = None  # the failed attempt's entry while its planned retry has not been sent
+
+    def not_sent(reason, error):
+        # Nothing is logged for a first attempt that cannot start: the raised failure says why.
+        if record is not None and log:
+            record["retry_not_started"] = reason
+        raise error
+
     while True:
-        over = usage is not None and (len(data) > MAX_REQUEST_BYTES
-                                      or usage.get("request_bytes", 0) + len(data) > MAX_TOTAL_REQUEST_BYTES)
-        late = clock() >= deadline  # never start an attempt after the hard deadline
-        if over or late:
-            if pending is not None:
-                pending["outcome"] = "stop: retry over request byte budget" if over else "stop: hard deadline before retry"
-            if over:
-                raise InspectionBudget("serialized request budget exceeded; evidence not submitted")
-            raise ReviewTimeout()
-        if pending is not None:
-            pending["outcome"] = "retry"  # only now is the retry actually sent
-            pending = None
+        if usage is not None and (len(data) > MAX_REQUEST_BYTES
+                                  or usage.get("request_bytes", 0) + len(data) > MAX_TOTAL_REQUEST_BYTES):
+            not_sent("over request byte budget", InspectionBudget("serialized request budget exceeded; evidence not submitted"))
+        if clock() >= deadline:  # never start an attempt after the hard deadline
+            not_sent("hard deadline", ReviewTimeout())
         if usage is not None:
             usage["request_bytes"] = usage.get("request_bytes", 0) + len(data)
-        attempts += 1
-        if record is not None:
-            record["attempts"] = attempts
-            record.setdefault("attempt_bytes", []).append(len(data))
-        entry, started = {"attempt": attempts}, clock()
+        entry, started = {"attempt": len(log) + 1}, clock()
         log.append(entry)
+        if record is not None:
+            record["attempts"] = len(log)
+            record.setdefault("attempt_bytes", []).append(len(data))
 
         def settle(outcome):
             entry.update({"seconds": round(clock() - started, 2), "remaining_s": round(deadline - clock(), 2),
@@ -1516,30 +1516,25 @@ def post_review(url, headers, body, cafile, deadline, record=None, usage=None, r
                 settle("stop: unusable response")
                 raise
             settle("ok")
-            return reply, attempts
+            return reply, len(log)
         if not transient:
             stop = "status not transient"
-        elif attempts >= 2:
+        elif len(log) >= 2:
             stop = "retry already used"
         elif deadline - clock() < RETRY_MIN_REMAINING_S:
             stop = f"under {RETRY_MIN_REMAINING_S}s remain"
         else:
             stop = None
+        settle("stop: " + stop if stop else "transient")
         if stop:
-            settle("stop: " + stop)
             raise last
-        # Provisional until the retry is actually sent (top of the loop), which may still be prevented
-        # by the request byte budget or the deadline; the entry then names that reason.
-        settle("retry not started")
         try:
             sleep(1)
             if refit is not None:
                 refit()
                 data = wire_bytes(body)
-        except ReviewTimeout:
-            entry["outcome"] = "stop: hard deadline before retry"
-            raise
-        pending = entry
+        except ReviewTimeout as error:
+            not_sent("hard deadline", error)
 
 
 def on_alarm(signum, frame):
@@ -1838,6 +1833,21 @@ def time_allows_inspection(remaining, slowest):
     return remaining >= 2 * max(VERDICT_RESERVE_S, slowest)
 
 
+def attempt_summary(rounds):
+    """Review-wide counts derived from the rounds' attempt logs (post_review): `attempts` (all started
+    attempts), and, only when nonzero, `retries` (attempts that followed an earlier attempt of their
+    round) and `retries_recovered` (rounds with a retry whose last attempt ended "ok")."""
+    logs = [r.get("attempt_log", []) for r in rounds]
+    summary = {"attempts": sum(map(len, logs))}
+    retried = [log for log in logs if len(log) > 1]
+    if retried:
+        summary["retries"] = sum(len(log) - 1 for log in retried)
+    recovered = sum(log[-1].get("outcome") == "ok" for log in retried)
+    if recovered:
+        summary["retries_recovered"] = recovered
+    return summary
+
+
 def model_review(event, name, args, why):
     """Native bounded review with a separate retryable empty-response stop.
 
@@ -1902,13 +1912,8 @@ def model_review(event, name, args, why):
             try:
                 reply, attempts = post_review(url, headers, body, cafile, deadline, record, fields, refit)
             finally:
-                fields["attempts"] += record["attempts"]
                 record["seconds"] = round(clock() - started, 2)
-                outcomes = [a.get("outcome") for a in record.get("attempt_log", [])]
-                if "retry" in outcomes:
-                    fields["retries"] = fields.get("retries", 0) + outcomes.count("retry")
-                    if outcomes[-1] == "ok":
-                        fields["retries_recovered"] = fields.get("retries_recovered", 0) + 1
+                fields.update(attempt_summary(rounds))
             verdict_only = state["verdict_only"]
             calls, message = tool_calls(protocol, reply)
             message_bytes = max(message_bytes or 0, len(json.dumps(message, ensure_ascii=False).encode("utf-8")))

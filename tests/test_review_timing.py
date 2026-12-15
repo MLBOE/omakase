@@ -124,16 +124,17 @@ class ReviewTimingTest(unittest.TestCase):
                 self.assertEqual(decision, "auto_approve")
                 self.assertEqual(len(self.stub.requests), 2)
                 self.assertEqual(fields["rounds"][0]["attempt_log"], [
-                    {"attempt": 1, "status": 503, "seconds": 3.0, "remaining_s": 42.0, "outcome": "retry"},
+                    {"attempt": 1, "status": 503, "seconds": 3.0, "remaining_s": 42.0, "outcome": "transient"},
                     {"attempt": 2, "status": 200, "seconds": 0.0, "remaining_s": 41.0, "outcome": "ok"}])
                 self.assertEqual((fields["attempts"], fields["retries"], fields["retries_recovered"]), (2, 1, 1))
+                self.assertNotIn("retry_not_started", fields["rounds"][0])  # the next attempt was started
                 self.assertEqual(fields["rounds"][0]["remaining_s"], 45.0)
                 self.assertNotIn("failure", fields)
 
     def test_non_transient_status_and_exhausted_retry_stop_with_a_reason(self):
         for protocol in PROTOCOLS:
             for statuses, outcomes in (([400], ["stop: status not transient"]),
-                                       ([503, 502], ["retry", "stop: retry already used"])):
+                                       ([503, 502], ["transient", "stop: retry already used"])):
                 with self.subTest(protocol=protocol, statuses=statuses):
                     self.clock.now = self.hook.STARTED
                     self.stub.statuses = list(statuses)
@@ -145,6 +146,9 @@ class ReviewTimingTest(unittest.TestCase):
                     self.assertEqual((decision, fields["failure"]), ("force_ask", "HTTPError"))
                     self.assertNotIn("retries_recovered", fields)
                     self.assertNotIn("native_verdict", fields)
+                    # Retries are derived from the attempts actually started in the round.
+                    self.assertEqual((fields["attempts"], fields.get("retries")), (len(statuses), len(statuses) - 1 or None))
+                    self.assertNotIn("retry_not_started", fields["rounds"][0])
 
     def test_transport_categories_are_coarse_and_never_carry_messages(self):
         hook = self.hook
@@ -177,13 +181,13 @@ class ReviewTimingTest(unittest.TestCase):
         refused_port.close()  # a real loopback port with no listener: connection refused
         cases = [
             ("reset then ok", None, [urllib.error.URLError(ConnectionResetError(104, "reset " + mention))],
-             ["reset", None], ["retry", "ok"], "auto_approve"),
-            ("timeout then ok", None, [TimeoutError("timed out " + mention)], ["timeout", None], ["retry", "ok"], "auto_approve"),
+             ["reset", None], ["transient", "ok"], "auto_approve"),
+            ("timeout then ok", None, [TimeoutError("timed out " + mention)], ["timeout", None], ["transient", "ok"], "auto_approve"),
             ("dns twice", None, [urllib.error.URLError(socket.gaierror(-3, "Temporary failure " + mention))] * 2,
-             ["dns", "dns"], ["retry", "stop: retry already used"], "force_ask"),
+             ["dns", "dns"], ["transient", "stop: retry already used"], "force_ask"),
             ("tls twice", None, [urllib.error.URLError(ssl.SSLCertVerificationError(1, "verify failed " + mention))] * 2,
-             ["tls", "tls"], ["retry", "stop: retry already used"], "force_ask"),
-            ("real refused loopback", closed, [], ["refused", "refused"], ["retry", "stop: retry already used"], "force_ask"),
+             ["tls", "tls"], ["transient", "stop: retry already used"], "force_ask"),
+            ("real refused loopback", closed, [], ["refused", "refused"], ["transient", "stop: retry already used"], "force_ask"),
         ]
         for protocol in PROTOCOLS:
             for label, url, script, transports, outcomes, expected in cases:
@@ -263,7 +267,7 @@ class ReviewTimingTest(unittest.TestCase):
         self.assertFalse(hook.time_allows_inspection(19.99, 0))
         self.assertTrue(hook.time_allows_inspection(30, 15))
         self.assertFalse(hook.time_allows_inspection(29.9, 15))
-        rounds = [{"attempt_log": [{"outcome": "retry", "seconds": 40}, {"outcome": "ok", "seconds": 7.5}]},
+        rounds = [{"attempt_log": [{"outcome": "transient", "seconds": 40}, {"outcome": "ok", "seconds": 7.5}]},
                   {"attempt_log": [{"outcome": "ok", "seconds": 12.25}]}, {}]
         self.assertEqual(hook.slowest_attempt(rounds), 12.25)  # failed attempts do not estimate a turn
         self.assertEqual(hook.slowest_attempt([]), 0)
@@ -304,7 +308,7 @@ class ReviewTimingTest(unittest.TestCase):
                 second = fields["rounds"][1]
                 self.assertEqual(second["offered_on_retry"], ["submit_verdict"])
                 self.assertEqual(fields["verdict_turn_for_time"], 2)
-                self.assertEqual([a["outcome"] for a in second["attempt_log"]], ["retry", "ok"])
+                self.assertEqual([a["outcome"] for a in second["attempt_log"]], ["transient", "ok"])
                 self.assertEqual(second["attempt_log"][0]["remaining_s"], 19.0)
                 self.assertEqual(second["attempt_log"][1]["remaining_s"], 18.0)  # after the 1 s pause
 
@@ -382,7 +386,8 @@ class ReviewTimingTest(unittest.TestCase):
             with self.assertRaises(hook.InspectionBudget):
                 hook.post_review(self.base_url, {}, body, None, self.clock.now + 45, record, usage)
         self.assertEqual(record["attempt_log"], [{"attempt": 1, "transport": "timeout", "seconds": 0.0,
-                                                  "remaining_s": 45.0, "outcome": "stop: retry over request byte budget"}])
+                                                  "remaining_s": 45.0, "outcome": "transient"}])
+        self.assertEqual(record["retry_not_started"], "over request byte budget")  # no second entry: no retry
         self.assertEqual((record["attempts"], usage["request_bytes"]), (1, size))
         command = {"CommandLine": "echo " + "文" * 20000, "BypassSandbox": True}
         for protocol in PROTOCOLS:
@@ -398,7 +403,8 @@ class ReviewTimingTest(unittest.TestCase):
                 self.assertEqual(decision, "force_ask")
                 self.assertIn("serialized request budget exceeded", fields["failure"])
                 log = fields["rounds"][0]["attempt_log"]
-                self.assertEqual([a["outcome"] for a in log], ["stop: retry over request byte budget"])
+                self.assertEqual([a["outcome"] for a in log], ["transient"])
+                self.assertEqual(fields["rounds"][0]["retry_not_started"], "over request byte budget")
                 self.assertEqual(fields["attempts"], 1)
                 self.assertNotIn("retries", fields)
                 self.assertNotIn("retries_recovered", fields)
@@ -416,8 +422,27 @@ class ReviewTimingTest(unittest.TestCase):
                 with mock.patch.object(hook, "sleep", alarm):
                     decision, _, fields = self.review(protocol)
                 self.assertEqual(decision, "force_ask")
-                self.assertEqual(fields["rounds"][0]["attempt_log"][0]["outcome"], "stop: hard deadline before retry")
+                self.assertEqual([a["outcome"] for a in fields["rounds"][0]["attempt_log"]], ["transient"])
+                self.assertEqual(fields["rounds"][0]["retry_not_started"], "hard deadline")
                 self.assertEqual(fields["deadline_stage"], "between requests")
+                self.assertEqual(fields["attempts"], 1)
+                self.assertNotIn("retries", fields)
+                self.assertEqual(len(self.stub.requests), 1)
+
+            with self.subTest(protocol=protocol, case="deadline passed during the retry pause"):
+                # No alarm: the pause itself ends past the deadline, so the retry is never started.
+                self.clock.now = self.hook.STARTED
+                self.stub.requests.clear()
+                self.stub.statuses = [503]
+                self.advance_while_answering(r1=29)  # 16 s left: the retry is eligible
+                with mock.patch.object(hook, "sleep", lambda seconds: self.clock.advance(17)):
+                    decision, _, fields = self.review(protocol)
+                self.stub.before_reply = {}
+                self.assertEqual(decision, "force_ask")
+                self.assertEqual(fields["failure"], "deadline exhausted (45s)")
+                self.assertEqual([a["outcome"] for a in fields["rounds"][0]["attempt_log"]], ["transient"])
+                self.assertEqual(fields["rounds"][0]["retry_not_started"], "hard deadline")
+                self.assertEqual((fields["attempts"], fields["deadline_stage"]), (1, "between requests"))
                 self.assertNotIn("retries", fields)
                 self.assertEqual(len(self.stub.requests), 1)
 
