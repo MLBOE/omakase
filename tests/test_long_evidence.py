@@ -169,30 +169,98 @@ class EntryPointTest(unittest.TestCase):
                     self.assertEqual(entry["inspection_bytes"], sum(len(json.dumps(r, ensure_ascii=False).encode()) for r in results))
 
     def test_error_results_count_against_the_inspection_total(self):
-        """Four missing paths plus files of 96000 and 34450 bytes: every serialized result, errors included,
-        is counted, the total stays within 128 KiB, and the large reads are shortened rather than overflowing."""
+        """Four missing paths plus files of 96000 and 34450 bytes, errors first or last: every serialized result,
+        errors included, is counted, the total stays within 128 KiB, and the large read is shortened rather
+        than overflowing, identically in either order."""
         (self.work / "big.txt").write_text(("b" * 79 + "\n") * 1200)   # 96000 bytes
         (self.work / "mid.txt").write_text(("m" * 49 + "\n") * 689)    # 34450 bytes
         self.assertEqual(((self.work / "big.txt").stat().st_size, (self.work / "mid.txt").stat().st_size), (96000, 34450))
         batch = [read(f"missing-{i}.txt") for i in range(4)] + [read("big.txt"), read("mid.txt")]
         for protocol in PROTOCOLS:
-            with self.subTest(protocol=protocol):
-                self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
-                self.stub.requests.clear()
-                self.stub.replies = [batch, verdict(False)]
-                self.assertEqual(self.run_hook({"CommandLine": "python3 big.txt", "BypassSandbox": True})["decision"],
-                                 "force_ask")
-                results = self.responses()
-                self.assertEqual([r.get("error_type") for r in results[:4]], ["FileNotFoundError"] * 4)
-                sent = sum(len(json.dumps(r, ensure_ascii=False).encode()) for r in results)
-                entry = self.assert_within_budgets()
-                self.assertEqual(entry["inspection_bytes"], sent)
-                self.assertLessEqual(sent, self.hook.MAX_INSPECTION_BYTES)
-                self.assertTrue(any(r.get("truncated") for r in results[4:]))
-                self.assertTrue(all(r["next_line"] == r["EndLine"] + 1 for r in results[4:] if r.get("truncated")))
-                self.assertNotIn("technical_stop", entry)
-                # Unused parts pass on: the smaller file is answered whole, the larger one is shortened.
-                self.assertEqual((results[5]["EndLine"], results[5]["truncated"]), (689, False))
+            seen = []
+            for label, order in (("errors first", batch), ("errors last", batch[::-1])):
+                with self.subTest(protocol=protocol, order=label):
+                    self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+                    self.stub.requests.clear()
+                    self.stub.replies = [order, verdict(False)]
+                    self.assertEqual(self.run_hook({"CommandLine": "python3 big.txt", "BypassSandbox": True})["decision"],
+                                     "force_ask")
+                    results = self.responses()
+                    errors = [r for r in results if "error" in r]
+                    self.assertEqual([r["error_type"] for r in errors], ["FileNotFoundError"] * 4)
+                    sent = sum(len(json.dumps(r, ensure_ascii=False).encode()) for r in results)
+                    entry = self.assert_within_budgets()
+                    self.assertEqual(entry["inspection_bytes"], sent)
+                    self.assertLessEqual(sent, self.hook.MAX_INSPECTION_BYTES)
+                    # Most of the room is used: besides the shortened page's own margin, what is left is the
+                    # conservative sizing of every result by its request bytes (the 128-byte framing allowance,
+                    # and OpenAI's second JSON escaping).
+                    self.assertGreater(sent, 0.9 * self.hook.MAX_INSPECTION_BYTES)
+                    self.assertEqual(entry["inspection_calls"], 6)
+                    self.assertNotIn("technical_stop", entry)
+                    # Unused parts pass on: the smaller file is answered whole, the larger one is shortened.
+                    by_name = {Path(r["path"]).name: r for r in results if "path" in r}
+                    self.assertEqual((by_name["mid.txt"]["EndLine"], by_name["mid.txt"]["truncated"]), (689, False))
+                    big = by_name["big.txt"]
+                    self.assertTrue(big["truncated"])
+                    self.assertEqual((big["next_line"], big["total_lines"]), (big["EndLine"] + 1, 1200))
+                    seen.append((sent, big["EndLine"]))
+            self.assertEqual(seen[0], seen[1])  # order independent
+
+    def test_a_listing_that_overflows_either_limit_stops_the_review_without_a_verdict(self):
+        """A listing larger than the next request's room (a large first request), or larger than the inspection
+        bytes left (after five large reads), is never sent: the review stops as incomplete inspection, a
+        technical deny for host commands and protected-file writes and fresh permission for a reviewed read."""
+        listing = self.work / "listing"
+        listing.mkdir()
+        for i in range(200):
+            (listing / (f"{i:03d}-" + "n" * 150)).touch()
+        for i in range(5):
+            (self.work / f"part{i}.txt").write_text(("p" * 79 + "\n") * 275)  # 22000 bytes each
+        listing_size = len(json.dumps(self.hook.inspect_directory({}, {"Path": str(listing)}), ensure_ascii=False).encode())
+        self.assertLess(listing_size, self.hook.MAX_INSPECTION_BYTES)
+        list_call = {"name": "list_dir", "args": {"Path": str(listing)}}
+        reads = [read(f"part{i}.txt") for i in range(5)]
+        command = {"CommandLine": "python3 tool.py", "BypassSandbox": True}
+        cases = (
+            # The request limit binds: long owner turns and instructions leave less room than the listing needs.
+            ("request limit", "run_command", command, True, [[list_call]], "deny", 1),
+            # The inspection limit binds: five large reads leave fewer inspection bytes than the listing needs.
+            ("inspection limit", "run_command", command, False, [reads, [list_call]], "deny", 2),
+            ("inspection limit, protected write", "write_file", {"Path": str(self.work / "AGENTS.md"), "Content": "x"},
+             False, [reads, [list_call]], "deny", 2),
+            ("inspection limit, reviewed read", "read_file", {"Path": str(self.work / "api_key.txt")}, False,
+             [reads, [list_call]], "force_ask", 2),
+        )
+        for protocol in PROTOCOLS:
+            for label, name, args, large_context, replies, expected, requests in cases:
+                with self.subTest(protocol=protocol, case=label):
+                    self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+                    self.stub.requests.clear()
+                    self.stub.replies = list(replies)
+                    instructions = self.work / "AGENTS.md"
+                    records = ()
+                    if large_context:
+                        instructions.write_text("事" * 24000)
+                        records = [{"type": "USER_INPUT", "content": c * 12000} for c in "文字"]
+                    try:
+                        self.assertEqual(self.run_hook(args, records, name=name)["decision"], expected)
+                    finally:
+                        instructions.unlink(missing_ok=True)
+                    self.assertEqual(len(self.stub.requests), requests)  # the listing is never submitted
+                    entry = self.assert_within_budgets()
+                    self.assertEqual(entry["failure"], "InspectionBudget: inspection result byte budget exhausted; "
+                                                       "requested evidence not shown")
+                    self.assertIsNone(entry["verdict"])
+                    self.assertEqual(entry.get("technical_stop", False), expected == "deny")
+                    last = self.stub.requests[-1]["raw_bytes"]
+                    used = entry.get("inspection_bytes", 0)
+                    if large_context:
+                        self.assertEqual(used, 0)
+                        self.assertGreater(listing_size, self.hook.MAX_REQUEST_BYTES - self.hook.FIRST_REQUEST_RESERVE - last)
+                    else:
+                        self.assertGreater(listing_size, self.hook.MAX_INSPECTION_BYTES - used)
+                        self.assertLess(listing_size + last + 1024, self.hook.MAX_REQUEST_BYTES - self.hook.FIRST_REQUEST_RESERVE)
 
     def long_chat(self):
         """Thirty-one genuine turns that together exceed the user turn budget. A short middle turn grants the

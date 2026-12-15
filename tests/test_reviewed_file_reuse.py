@@ -316,22 +316,55 @@ class ReuseTest(unittest.TestCase):
                     self.assertEqual(self.run_script(replies=[verdict()], conversation=conversation), "auto_approve")
                     firsts[conversation] = self.stub.requests[0]["raw_text"].replace(OTHER, CONV)
                 self.assertEqual(firsts[CONV], firsts[OTHER])
-        # A notice is used only where it fits the room for that result and is smaller than the file;
-        # otherwise ordinary inspection runs and the file is not marked as announced.
+        # A notice is used once per review and only where it is smaller than the file; otherwise ordinary
+        # inspection runs and the file is not marked as announced.
         event = {"conversationId": CONV, "cwd": str(self.work)}
         with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.state_home)}):
             memo = hook.new_memo(event)
             event["_memo"] = memo
-            self.assertIsNone(hook.reviewed_file_notice(event, "view_file", {"Path": str(self.script)}, 200, "genai"))
+            self.assertIsNone(hook.reviewed_file_notice(event, "list_dir", {"Path": str(self.script)}, "genai"))
             self.assertEqual((memo["shown"], memo["hits"]), (set(), 0))
-            self.assertTrue(hook.reviewed_file_notice(event, "view_file", {"Path": str(self.script)}, 10 ** 6, "openai"))
+            self.assertTrue(hook.reviewed_file_notice(event, "view_file", {"Path": str(self.script)}, "openai"))
             self.assertEqual(memo["hits"], 1)
+            self.assertIsNone(hook.reviewed_file_notice(event, "view_file", {"Path": str(self.script)}, "openai"))
         tiny = self.scratch / "tiny.py"
         self.stub.replies = [verdict()]
         self.assertEqual(self.run_hook({"Path": str(tiny), "Content": "x = 1\n", "Overwrite": True}, name="write_file"), "auto_approve")
         self.assertEqual(self.entry()["reviewed_file_memo"], "recorded")
         tiny.write_text("x = 1\n")
         self.assertEqual(self.assert_ordinary(tiny)["content"], "x = 1\n")
+
+    def test_a_cached_large_file_becomes_a_short_notice_and_leaves_room_for_a_large_sibling(self):
+        """A remembered 90 KB file and a new 90 KB file (multibyte text with quotes and a backslash) in one batch,
+        in either order and both protocols: the notice is sized as the notice, so the new file is answered
+        whole instead of both being cut to half the room."""
+        hook = load_hook()
+        cached, fresh = self.scratch / "cached.py", self.scratch / "fresh.py"
+        cached.write_text("".join(f"def cached_{i:04d}(): return {i}  # padding padding padding\n" for i in range(1600)))
+        fresh.write_text("".join(f'    total += 计算(values[{i:04d}], "单位\\t")  # 中文注释 {i:04d}\n' for i in range(1370)))
+        sizes = (cached.stat().st_size, fresh.stat().st_size)
+        self.assertTrue(all(88 * 1024 < n < 92 * 1024 for n in sizes), sizes)
+        data = cached.read_bytes()
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.state_home)}):
+            hook.memo_record(CONV, os.path.realpath(cached), hashlib.sha256(data).hexdigest(), len(data))
+        for protocol in ("genai", "openai"):
+            for order in ((cached, fresh), (fresh, cached)):
+                with self.subTest(protocol=protocol, first=order[0].name):
+                    self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+                    self.assertEqual(self.run_script("make all", [[read(p) for p in order], verdict()]), "auto_approve")
+                    results = {Path(r["path"]).name: r for r in self.responses(1)}
+                    self.assertTrue(results["cached.py"]["previously_reviewed"])
+                    self.assertNotIn("content", results["cached.py"])
+                    whole = results["fresh.py"]
+                    self.assertEqual((whole["truncated"], whole["next_line"], whole["total_lines"]), (False, None, 1370))
+                    self.assertEqual(whole["content"], fresh.read_text())
+                    entry = self.entry()
+                    self.assertEqual(entry["reviewed_file_notices"], 1)
+                    self.assertNotIn("failure", entry)
+                    self.assertEqual(entry["inspection_bytes"], sum(len(json.dumps(r, ensure_ascii=False).encode())
+                                                                    for r in results.values()))
+                    self.assertLessEqual(entry["inspection_bytes"], hook.MAX_INSPECTION_BYTES)
+                    self.assertTrue(all(r["raw_bytes"] <= hook.MAX_REQUEST_BYTES for r in self.stub.requests))
 
     def test_finding2_a_same_named_file_elsewhere_is_not_evidence_for_the_named_path(self):
         figure = self.scratch / "figure.py"

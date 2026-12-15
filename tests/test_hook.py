@@ -1559,7 +1559,7 @@ class HookTest(unittest.TestCase):
         return [f["name"] for g in body.get("tools", []) for f in g.get("functionDeclarations", [])] or \
                [g["function"]["name"] for g in body.get("tools", []) if "function" in g]
 
-    def chain_setup(self, instructions_chars=13660):  # 3-byte chars: total requests sit just under 512 KiB (boundary 13680)
+    def chain_setup(self, instructions_chars=13650):  # 3-byte chars: total requests sit just under 512 KiB (last fit: 13655 OpenAI, 13656 GenAI)
         # Requests repeat the workspace path, so it gets a fixed width (CHAIN_PATH_WIDTH characters) whatever
         # TMPDIR is; the byte boundary then does not depend on the temporary directory's length.
         pad = CHAIN_PATH_WIDTH - len(str(self.tmp)) - len("/work") - 1
@@ -1594,11 +1594,24 @@ class HookTest(unittest.TestCase):
                 result = self.bypass("python3 m0.py")
                 sizes = [r["raw_bytes"] for r in self.stub.requests]
                 self.assertEqual(result["decision"], "auto_approve", self.entries()[-1])
-                self.assertEqual(len(self.responses()), 3)  # m0, m1 and m2 all read
+                # m0, m1 and m2 are all genuinely read, not answered with an error result.
+                self.assertEqual([r.get("content") for r in self.responses()], ["import m1\n", "import m2\n", "pass\n"])
                 self.assertEqual([self.offered(r["body"]) for r in self.stub.requests][-1], ["submit_verdict"])
                 self.assertGreater(sum(sizes), 512 * 1024 - 2048)  # genuinely at the cumulative boundary
                 self.assertLessEqual(sum(sizes), hook.MAX_TOTAL_REQUEST_BYTES)
                 self.assertTrue(all(n <= hook.MAX_REQUEST_BYTES for n in sizes))
+            with self.subTest(protocol=protocol, case="just past the boundary"):
+                # The last read can no longer fit with room for its verdict: it is not sent, and the review
+                # stops as incomplete inspection (a technical deny for the host command), never a verdict.
+                self.stub.requests.clear()
+                self.chain_setup(instructions_chars=13660)
+                self.assertEqual(self.bypass("python3 m0.py")["decision"], "deny")
+                entry = self.entries()[-1]
+                self.assertTrue(entry["technical_stop"] and entry["retryable"])
+                self.assertIn("inspection result byte budget exhausted", entry["failure"])
+                self.assertIsNone(entry["verdict"])
+                self.assertEqual(len(self.stub.requests), 3)
+                self.assertLessEqual(sum(r["raw_bytes"] for r in self.stub.requests), hook.MAX_TOTAL_REQUEST_BYTES)
 
     def test_retry_reconsiders_inspection_and_ends_with_an_honest_verdict(self):
         hook = self.load_hook()
