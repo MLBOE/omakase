@@ -557,10 +557,24 @@ class HookTest(unittest.TestCase):
     def test_aggregate_inspection_budget_and_oversized_action(self):
         for i in range(6):
             (self.work / f"large{i}").write_text("x" * 63 + "\n" + ("x" * 63 + "\n") * 1498)
+        # A batch larger than the aggregate budget shares it: every read is shortened (truncated, with
+        # next_line) and the reviewer's own verdict follows; the 128 KiB total is never exceeded.
         self.stub.replies = [[read(f"large{i}") for i in range(6)], verdict(False)]
+        self.assertEqual(self.bypass("python3 large0")["decision"], "force_ask")
+        self.assertTrue(all(r["truncated"] and r["next_line"] == r["EndLine"] + 1 for r in self.responses()))
+        self.assertEqual(len(self.responses()), 6)
+        self.assertEqual(self.entries()[-1]["verdict"], "ask")
+        self.assertNotIn("technical_stop", self.entries()[-1])
+        self.assertLessEqual(self.entries()[-1]["inspection_bytes"], 128 * 1024)
+        # A result that cannot fit the inspection bytes left at all still stops the review.
+        listing = self.work / "listing"
+        listing.mkdir()
+        for i in range(200):
+            (listing / (f"{i:03d}-" + "n" * 120)).touch()
+        self.stub.replies = [[read(f"large{i}") for i in range(6)], [{"name": "list_dir", "args": {"Path": str(listing)}}]]
         self.assertEqual(self.bypass("python3 large0")["decision"], "deny")
         self.assertTrue(self.entries()[-1]["technical_stop"])
-        self.assertIn("budget", self.entries()[-1]["failure"])
+        self.assertIn("inspection result byte budget", self.entries()[-1]["failure"])
         self.assertLessEqual(self.entries()[-1]["inspection_bytes"], 128 * 1024)
         count = len(self.stub.requests)
         self.assertEqual(self.bypass("x" * 64001)["decision"], "force_ask")
@@ -968,10 +982,17 @@ class HookTest(unittest.TestCase):
         (self.work / "large").write_text("x\n" * 34000)
         self.stub.replies = [[read("large", EndLine=1600)] * 8, [read("large", EndLine=1600)] * 4, verdict()]
         self.assertEqual(self.bypass("python3 large")["decision"], "auto_approve")
+        # Two reads that together exceed the inspection bytes left share them: the first is shortened to
+        # its part (truncated, with next_line) instead of stopping the review, and the unused remainder
+        # passes to the second.
         (self.work / "large").write_text(("x" * 67 + "\n") * 1000)
-        self.stub.replies = [[read("large"), read("large")]]
-        self.assertEqual(self.bypass("python3 large")["decision"], "deny")
-        self.assertIn("byte budget", self.entries()[-1]["failure"])
+        self.stub.replies = [[read("large"), read("large")], verdict()]
+        self.assertEqual(self.bypass("python3 large")["decision"], "auto_approve")
+        first, second = self.responses()
+        self.assertTrue(first["truncated"] and first["next_line"] == first["EndLine"] + 1 < 1000)
+        self.assertEqual((second["EndLine"], second["truncated"]), (1000, False))  # its share passed on
+        self.assertLessEqual(self.entries()[-1]["inspection_bytes"], 128 * 1024)
+        self.assertNotIn("failure", self.entries()[-1])
 
     def test_post_inspection_deadline_at_normal_entrypoint(self):
         snapshot = self.tmp / "short-deadline.py"
@@ -1536,7 +1557,7 @@ class HookTest(unittest.TestCase):
         return [f["name"] for g in body.get("tools", []) for f in g.get("functionDeclarations", [])] or \
                [g["function"]["name"] for g in body.get("tools", []) if "function" in g]
 
-    def chain_setup(self, instructions_chars=14228):  # 3-byte chars: total requests sit just under 512 KiB
+    def chain_setup(self, instructions_chars=14105):  # 3-byte chars: total requests sit just under 512 KiB
         self.write_transcript({"type": "USER_INPUT", "content": "文" * 12000}, {"type": "USER_INPUT", "content": "字" * 12000})
         (self.work / "AGENTS.md").write_text("事" * instructions_chars)
         (self.work / "m0.py").write_text("import m1\n")
