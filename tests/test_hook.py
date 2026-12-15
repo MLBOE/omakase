@@ -975,7 +975,8 @@ class HookTest(unittest.TestCase):
 
     def test_post_inspection_deadline_at_normal_entrypoint(self):
         snapshot = self.tmp / "short-deadline.py"
-        snapshot.write_text(HOOK.read_text().replace("REVIEW_DEADLINE_S = 45", "REVIEW_DEADLINE_S = 0.3"))
+        snapshot.write_text(HOOK.read_text().replace("REVIEW_DEADLINE_S = 45", "REVIEW_DEADLINE_S = 0.3")
+                            .replace("VERDICT_RESERVE_S = 10", "VERDICT_RESERVE_S = 0.05"))
         self.stub.replies = [[read("missing")], verdict()]
         self.stub.before_reply = {2: lambda: setattr(self.stub, "delay", .5)}
         with mock.patch(__name__ + ".HOOK", snapshot):

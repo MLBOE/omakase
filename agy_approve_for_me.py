@@ -12,6 +12,7 @@ import os
 import pathlib
 import re
 import signal
+import socket
 import sqlite3
 import ssl
 import stat
@@ -26,6 +27,10 @@ import fcntl
 import tempfile
 
 STARTED = time.monotonic()
+# Every review deadline and timing decision reads `clock`, and the pause before a transport retry
+# uses `sleep`, so offline tests can substitute a fake clock instead of waiting in wall-clock time.
+clock = time.monotonic
+sleep = time.sleep
 
 DEFAULT_MODEL = "gemini-4-hydrogen"
 GEMINI_API_URL = "https://generativelanguage.googleapis.com"
@@ -36,6 +41,11 @@ REVIEW_DEADLINE_S = 45
 # once, and only while at least this many seconds of the deadline remain.
 RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
 RETRY_MIN_REMAINING_S = 15
+# Seconds kept for the final verdict turn. Before a turn that offers inspection (and again before
+# that turn's transient retry), the time left must cover that turn and one following verdict turn,
+# each estimated as the slowest successful backend attempt seen so far in this review and at least
+# VERDICT_RESERVE_S; otherwise the turn is sent as the verdict-only final turn (time_allows_inspection).
+VERDICT_RESERVE_S = 10
 # The reviewed call is always shown whole. A call whose arguments, serialized as JSON, exceed this
 # many characters asks instead of being reviewed.
 MAX_ACTION_CHARS = 64000
@@ -1379,43 +1389,103 @@ def fit_first_request(event, name, args, why):
                                "context_reduced": limits.get("reduced")}
 
 
+def transport_category(error):
+    """Coarse category of a transport failure: "timeout", "refused", "reset", "dns" or "tls", or None
+    when not identifiable. Only exception classes are examined, never messages, which can carry the
+    private gateway URL; urllib's URLError is classified by the exception it wraps."""
+    if isinstance(error, urllib.error.URLError) and not isinstance(error, urllib.error.HTTPError):
+        error = error.reason
+    for kinds, category in ((ssl.SSLError, "tls"), (TimeoutError, "timeout"), (socket.gaierror, "dns"),
+                            (ConnectionRefusedError, "refused"),
+                            ((ConnectionResetError, ConnectionAbortedError, BrokenPipeError), "reset")):
+        if isinstance(error, kinds):
+            return category
+    return None
+
+
 def post_review(url, headers, body, cafile, deadline, record=None, usage=None, refit=None):
-    """POST the review and return (reply JSON, attempts). Retries one transient failure while
-    RETRY_MIN_REMAINING_S of the deadline remain; raises the last error otherwise. Before a retry,
-    `refit` may revise `body` (for example to a verdict-only request) given the bytes already sent."""
+    """POST the review and return (reply JSON, attempts). Retries one transient failure (RETRY_STATUS,
+    or a transport error) while RETRY_MIN_REMAINING_S of the deadline remain; raises the last error
+    otherwise. Before a retry, `refit` may revise `body` (for example to a verdict-only request).
+
+    When `record` is given, each attempt appends to record["attempt_log"] one entry of fixed-vocabulary
+    telemetry, never URLs, headers, bodies or exception messages:
+      attempt: 1-based attempt number within this round;
+      status: the numeric HTTP status, when a response or HTTPError carried one;
+      transport: transport_category of a failure without a status, when identifiable;
+      seconds: elapsed seconds of the attempt; remaining_s: seconds left before the hard deadline when
+        it ended (negative values are not clamped);
+      outcome: "ok", "retry", or "stop: <reason>" (status not transient, retry already used, under
+        RETRY_MIN_REMAINING_S remain, hard deadline, unusable response, unexpected error).
+    Response request IDs and other response headers are never recorded."""
     handlers = [NoRedirect()]
     if cafile:
         handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=cafile)))
     opener = urllib.request.build_opener(*handlers)
     data = wire_bytes(body)
     attempts = 0
+    log = record.setdefault("attempt_log", []) if record is not None else []
     while True:
         if usage is not None:
             if len(data) > MAX_REQUEST_BYTES or usage.get("request_bytes", 0) + len(data) > MAX_TOTAL_REQUEST_BYTES:
                 raise InspectionBudget("serialized request budget exceeded; evidence not submitted")
+        if clock() >= deadline:
+            raise ReviewTimeout()  # never start an attempt after the hard deadline
+        if usage is not None:
             usage["request_bytes"] = usage.get("request_bytes", 0) + len(data)
         attempts += 1
         if record is not None:
             record["attempts"] = attempts
             record.setdefault("attempt_bytes", []).append(len(data))
+        entry, started = {"attempt": attempts}, clock()
+        log.append(entry)
+
+        def settle(outcome):
+            entry.update({"seconds": round(clock() - started, 2), "remaining_s": round(deadline - clock(), 2),
+                          "outcome": outcome})
+
         request = urllib.request.Request(url, data=data, method="POST", headers=headers)
         try:
-            with opener.open(request, timeout=max(1.0, deadline - time.monotonic())) as response:
-                data = response.read(MAX_RESPONSE_BYTES + 1)
-                if len(data) > MAX_RESPONSE_BYTES:
-                    raise ValueError("model response exceeds byte limit")
-                return unique_json(data), attempts
+            # The socket timeout is a backstop; the SIGALRM hard deadline interrupts the attempt first.
+            with opener.open(request, timeout=max(1.0, deadline - clock())) as response:
+                entry["status"] = response.status
+                reply = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(reply) > MAX_RESPONSE_BYTES:
+                raise ValueError("model response exceeds byte limit")
+            reply = unique_json(reply)
         except urllib.error.HTTPError as error:
-            if error.code not in RETRY_STATUS:
-                raise
-            last = error
-        except (ValueError, ReviewTimeout):
+            entry["status"] = error.code
+            last, transient = error, error.code in RETRY_STATUS
+            with contextlib.suppress(Exception):
+                error.close()  # only the status is used; release the connection before any retry
+        except ReviewTimeout:
+            settle("stop: hard deadline")
+            raise
+        except ValueError:
+            settle("stop: unusable response")
             raise
         except OSError as error:  # timeouts, refused or reset connections, TLS and DNS errors
-            last = error
-        if attempts >= 2 or deadline - time.monotonic() < RETRY_MIN_REMAINING_S:
+            if transport_category(error):
+                entry["transport"] = transport_category(error)
+            last, transient = error, True
+        except Exception:
+            settle("stop: unexpected error")
+            raise
+        else:
+            settle("ok")
+            return reply, attempts
+        if not transient:
+            stop = "status not transient"
+        elif attempts >= 2:
+            stop = "retry already used"
+        elif deadline - clock() < RETRY_MIN_REMAINING_S:
+            stop = f"under {RETRY_MIN_REMAINING_S}s remain"
+        else:
+            stop = None
+        settle("stop: " + stop if stop else "retry")
+        if stop:
             raise last
-        time.sleep(1)
+        sleep(1)
         if refit is not None:
             refit()
             data = wire_bytes(body)
@@ -1683,6 +1753,17 @@ def force_verdict(body, protocol):
     attach_tools(body, protocol, TOOLS[-1:])
 
 
+def slowest_attempt(rounds):
+    """Seconds of the slowest successful backend attempt in this review's rounds, 0 before any."""
+    return max((a["seconds"] for r in rounds for a in r.get("attempt_log", []) if a.get("outcome") == "ok"), default=0)
+
+
+def time_allows_inspection(remaining, slowest):
+    """Whether `remaining` seconds before the hard deadline cover a turn that offers inspection and the
+    verdict turn after it, each estimated as `slowest` (slowest_attempt) and at least VERDICT_RESERVE_S."""
+    return remaining >= 2 * max(VERDICT_RESERVE_S, slowest)
+
+
 def model_review(event, name, args, why):
     """Native bounded review with a separate retryable empty-response stop.
 
@@ -1698,44 +1779,62 @@ def model_review(event, name, args, why):
         return "force_ask", "Review unavailable: this platform has no supported hard deadline.", {**fields, "failure": "hard deadline unavailable"}
     if alarm:
         signal.signal(signal.SIGALRM, on_alarm)
-        signal.setitimer(signal.ITIMER_REAL, max(.001, deadline - time.monotonic()))
+        signal.setitimer(signal.ITIMER_REAL, max(.001, deadline - clock()))
     try:
         event, context, (url, headers, body, protocol, cafile), info = fit_first_request(event, name, args, why)
         fields.update({k: v for k, v in info.items() if v})
         total_bytes, nudged, initial_empty, verdict_only = 0, False, False, False
         message_bytes = None  # largest model message seen so far in this review
         for turn in range(1, MAX_TURNS + 1):
-            if time.monotonic() >= deadline:
+            if clock() >= deadline:
                 raise ReviewTimeout()
             if turn == MAX_TURNS and not verdict_only:
                 loop_message(body, protocol, FINAL_TURN_TEXT)
             offered = TOOLS if turn < MAX_TURNS and not nudged and not verdict_only else TOOLS[-1:]
             attach_tools(body, protocol, offered)
             expected = message_bytes or LOOKAHEAD_MESSAGE_BYTES
-            if offered is TOOLS and not can_inspect(body, protocol, fields["request_bytes"], expected):
-                # Inspecting now would leave no cumulative room for the verdict: ask for it now.
+
+            def verdict_limit():
+                # Why inspection cannot be offered now, or None: the cumulative byte budget could not
+                # carry the following verdict request, or the time left could not hold this turn and
+                # a verdict turn after it (an offered inspection reply arriving late is then answered
+                # by results plus a verdict-only turn, never another inspection offer).
+                if not can_inspect(body, protocol, fields["request_bytes"], expected):
+                    return "budget"
+                if not time_allows_inspection(deadline - clock(), slowest_attempt(rounds)):
+                    return "time"
+                return None
+            limit = verdict_limit() if offered is TOOLS else None
+            if limit:
+                # Inspecting now would leave no room for the verdict: ask for it now.
                 verdict_only = True
                 force_verdict(body, protocol)
-                fields["verdict_turn_for_budget"] = turn
+                fields["verdict_turn_for_" + limit] = turn
             record = {"turn": turn, "request_bytes": len(wire_bytes(body)), "attempts": 0, "tools": [],
-                      "offered": offered_names(body)}
+                      "offered": offered_names(body), "remaining_s": round(deadline - clock(), 2)}
             rounds.append(record)
             state = {"verdict_only": verdict_only}
 
             def refit():
-                # A retry repeats bytes against the cumulative budget: if an inspection offer can
-                # no longer leave room for its verdict, retry as the verdict-only final turn.
-                if not state["verdict_only"] and not can_inspect(body, protocol, fields["request_bytes"], expected):
+                # A retry repeats bytes against the cumulative budget and spends time: if an inspection
+                # offer can no longer leave room or time for its verdict, retry as the verdict-only turn.
+                limit = None if state["verdict_only"] else verdict_limit()
+                if limit:
                     state["verdict_only"] = True
                     force_verdict(body, protocol)
-                    fields["verdict_turn_for_budget"] = turn
+                    fields["verdict_turn_for_" + limit] = turn
                     record["offered_on_retry"] = offered_names(body)
-            started = time.monotonic()
+            started = clock()
             try:
                 reply, attempts = post_review(url, headers, body, cafile, deadline, record, fields, refit)
             finally:
                 fields["attempts"] += record["attempts"]
-                record["seconds"] = round(time.monotonic() - started, 2)
+                record["seconds"] = round(clock() - started, 2)
+                outcomes = [a.get("outcome") for a in record.get("attempt_log", [])]
+                if "retry" in outcomes:
+                    fields["retries"] = fields.get("retries", 0) + outcomes.count("retry")
+                    if outcomes[-1] == "ok":
+                        fields["retries_recovered"] = fields.get("retries_recovered", 0) + 1
             verdict_only = state["verdict_only"]
             calls, message = tool_calls(protocol, reply)
             message_bytes = max(message_bytes or 0, len(json.dumps(message, ensure_ascii=False).encode("utf-8")))
@@ -1830,6 +1929,11 @@ def model_review(event, name, args, why):
         # Network exceptions may contain a private URL. Keep the error category only.
         if isinstance(error, (urllib.error.URLError, OSError)):
             failure = type(error).__name__
+        if isinstance(error, ReviewTimeout):
+            # Where the hard deadline struck: inside a backend attempt (its attempt_log entry ends
+            # "stop: hard deadline") or in local work between requests.
+            last = (rounds[-1].get("attempt_log") or [{}])[-1] if rounds else {}
+            fields["deadline_stage"] = "backend request" if last.get("outcome") == "stop: hard deadline" else "between requests"
         if fields["inspection_started"] and (name in WRITE_TOOLS or (name == "run_command" and args.get("BypassSandbox"))):
             return "deny", f"No usable policy verdict after inspection began ({failure}); this action did not run. Retry with narrower scope. This is a technical stop, not a finding of malicious intent.", {
                 **fields, "failure": failure, "technical_stop": True, "retryable": True}
@@ -2099,7 +2203,7 @@ def record_reviewed_write(event, memo, name, args):
         return "not recorded: complete content was not shown to the review"
     if "\0" in content:
         return "not recorded: binary content"  # ordinary inspection withholds NUL-bearing files
-    remaining = STARTED + REVIEW_DEADLINE_S - time.monotonic()
+    remaining = STARTED + REVIEW_DEADLINE_S - clock()
     if remaining < MEMO_MIN_REMAINING_S:
         return "not recorded: review deadline too close"
     signal.signal(signal.SIGALRM, on_alarm)
@@ -2188,7 +2292,7 @@ def main():
     if fields is not None:
         log_event({"conversation": event.get("conversationId"), "call": tool.get("id"), "step": event.get("stepIdx"),
                    "cwd": event.get("cwd"), "tool": name, **fields, "decision": decision, "reason": redact(reason),
-                   "seconds": round(time.monotonic() - STARTED, 2)})
+                   "seconds": round(clock() - STARTED, 2)})
 
 
 if __name__ == "__main__":
