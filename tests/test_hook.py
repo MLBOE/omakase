@@ -20,6 +20,8 @@ from unittest import mock
 HOOK = Path(__file__).resolve().parents[1] / "agy_approve_for_me.py"
 # Outside /tmp; the hook only compares paths under it, so it need not exist.
 FAKE_HOME = Path("/nonexistent/agy-test-home")
+# Workspace path width of the byte-boundary chain fixture (chain_setup), independent of TMPDIR.
+CHAIN_PATH_WIDTH = 200
 
 
 def verdict(reversible=True, file_read_error=False, reason="Test."):
@@ -982,15 +984,15 @@ class HookTest(unittest.TestCase):
         (self.work / "large").write_text("x\n" * 34000)
         self.stub.replies = [[read("large", EndLine=1600)] * 8, [read("large", EndLine=1600)] * 4, verdict()]
         self.assertEqual(self.bypass("python3 large")["decision"], "auto_approve")
-        # Two reads that together exceed the inspection bytes left share them: the first is shortened to
-        # its part (truncated, with next_line) instead of stopping the review, and the unused remainder
-        # passes to the second.
+        # Two equal reads that together exceed the inspection bytes left share them by need: each is
+        # shortened to an equal part (truncated, with next_line) instead of stopping the review.
         (self.work / "large").write_text(("x" * 67 + "\n") * 1000)
         self.stub.replies = [[read("large"), read("large")], verdict()]
         self.assertEqual(self.bypass("python3 large")["decision"], "auto_approve")
         first, second = self.responses()
-        self.assertTrue(first["truncated"] and first["next_line"] == first["EndLine"] + 1 < 1000)
-        self.assertEqual((second["EndLine"], second["truncated"]), (1000, False))  # its share passed on
+        for page in (first, second):
+            self.assertTrue(page["truncated"] and page["next_line"] == page["EndLine"] + 1 < 1000)
+        self.assertEqual(first["EndLine"], second["EndLine"])  # order does not decide the split
         self.assertLessEqual(self.entries()[-1]["inspection_bytes"], 128 * 1024)
         self.assertNotIn("failure", self.entries()[-1])
 
@@ -1557,7 +1559,14 @@ class HookTest(unittest.TestCase):
         return [f["name"] for g in body.get("tools", []) for f in g.get("functionDeclarations", [])] or \
                [g["function"]["name"] for g in body.get("tools", []) if "function" in g]
 
-    def chain_setup(self, instructions_chars=14105):  # 3-byte chars: total requests sit just under 512 KiB
+    def chain_setup(self, instructions_chars=13660):  # 3-byte chars: total requests sit just under 512 KiB (boundary 13680)
+        # Requests repeat the workspace path, so it gets a fixed width (CHAIN_PATH_WIDTH characters) whatever
+        # TMPDIR is; the byte boundary then does not depend on the temporary directory's length.
+        pad = CHAIN_PATH_WIDTH - len(str(self.tmp)) - len("/work") - 1
+        self.assertTrue(0 < pad <= 255, f"TMPDIR {self.tmp} is too long for the fixed-width chain fixture")
+        self.work = self.tmp / ("p" * pad) / "work"
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.assertEqual(len(str(self.work)), CHAIN_PATH_WIDTH)
         self.write_transcript({"type": "USER_INPUT", "content": "文" * 12000}, {"type": "USER_INPUT", "content": "字" * 12000})
         (self.work / "AGENTS.md").write_text("事" * instructions_chars)
         (self.work / "m0.py").write_text("import m1\n")

@@ -139,6 +139,61 @@ class EntryPointTest(unittest.TestCase):
                 self.assertNotIn("technical_stop", entry)
                 self.assertGreater(entry["inspection_bytes"], self.hook.MAX_INSPECTION_BYTES - 8 * 1024)
 
+    def test_mixed_listing_and_small_reads_fit_in_either_order(self):
+        """A 190-entry listing of 61-63 character names and seven distinct four-byte reads fit together; room
+        is shared by need, so neither order stops the review and nothing is shortened."""
+        listing = self.work / "listing"
+        listing.mkdir()
+        for i in range(190):
+            (listing / (f"{i:03d}-" + "n" * (53 + i % 3) + ".txt")).touch()
+        for i in range(7):
+            (self.work / f"s{i}.txt").write_text(f"v{i}\n\n")
+        reads = [read(f"s{i}.txt") for i in range(7)]
+        listing_call = {"name": "list_dir", "args": {"Path": str(listing)}}
+        for protocol in PROTOCOLS:
+            for label, batch in (("listing first", [listing_call] + reads), ("listing last", reads + [listing_call])):
+                with self.subTest(protocol=protocol, order=label):
+                    self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+                    self.stub.requests.clear()
+                    self.stub.replies = [batch, verdict()]
+                    self.assertEqual(self.run_hook({"CommandLine": "python3 s0.txt", "BypassSandbox": True})["decision"],
+                                     "auto_approve")
+                    results = self.responses()
+                    listed = next(r for r in results if "entries" in r)
+                    self.assertEqual((len(listed["entries"]), listed["truncated"]), (190, False))
+                    self.assertTrue(all(len(n["name"]) in (61, 62, 63) for n in listed["entries"]))
+                    contents = sorted(r["content"] for r in results if "content" in r)
+                    self.assertEqual(contents, [f"v{i}\n\n" for i in range(7)])
+                    entry = self.assert_within_budgets()
+                    self.assertNotIn("failure", entry)
+                    self.assertEqual(entry["inspection_bytes"], sum(len(json.dumps(r, ensure_ascii=False).encode()) for r in results))
+
+    def test_error_results_count_against_the_inspection_total(self):
+        """Four missing paths plus files of 96000 and 34450 bytes: every serialized result, errors included,
+        is counted, the total stays within 128 KiB, and the large reads are shortened rather than overflowing."""
+        (self.work / "big.txt").write_text(("b" * 79 + "\n") * 1200)   # 96000 bytes
+        (self.work / "mid.txt").write_text(("m" * 49 + "\n") * 689)    # 34450 bytes
+        self.assertEqual(((self.work / "big.txt").stat().st_size, (self.work / "mid.txt").stat().st_size), (96000, 34450))
+        batch = [read(f"missing-{i}.txt") for i in range(4)] + [read("big.txt"), read("mid.txt")]
+        for protocol in PROTOCOLS:
+            with self.subTest(protocol=protocol):
+                self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+                self.stub.requests.clear()
+                self.stub.replies = [batch, verdict(False)]
+                self.assertEqual(self.run_hook({"CommandLine": "python3 big.txt", "BypassSandbox": True})["decision"],
+                                 "force_ask")
+                results = self.responses()
+                self.assertEqual([r.get("error_type") for r in results[:4]], ["FileNotFoundError"] * 4)
+                sent = sum(len(json.dumps(r, ensure_ascii=False).encode()) for r in results)
+                entry = self.assert_within_budgets()
+                self.assertEqual(entry["inspection_bytes"], sent)
+                self.assertLessEqual(sent, self.hook.MAX_INSPECTION_BYTES)
+                self.assertTrue(any(r.get("truncated") for r in results[4:]))
+                self.assertTrue(all(r["next_line"] == r["EndLine"] + 1 for r in results[4:] if r.get("truncated")))
+                self.assertNotIn("technical_stop", entry)
+                # Unused parts pass on: the smaller file is answered whole, the larger one is shortened.
+                self.assertEqual((results[5]["EndLine"], results[5]["truncated"]), (689, False))
+
     def long_chat(self):
         """Thirty-one genuine turns that together exceed the user turn budget. A short middle turn names the
         target and the next genuine turn states a restriction scoped to it; a long turn-20 stops the newest

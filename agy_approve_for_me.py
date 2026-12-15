@@ -1705,27 +1705,63 @@ def result_wire_size(result, protocol):
     return len((json.dumps(text, ensure_ascii=False) if protocol == "openai" else text).encode("utf-8")) + 128
 
 
-def fitted_result(event, tool, arguments, share, protocol):
-    """Run one inspection whose result fits `share` bytes of the next request.
+def result_bytes(result):
+    """Serialized UTF-8 bytes of a tool result, as counted against MAX_INSPECTION_BYTES."""
+    return len(json.dumps(result, ensure_ascii=False).encode("utf-8"))
+
+
+def inspection_error(error):
+    """The tool result reporting a failed or unshown inspection to the reviewer."""
+    return {"error": str(error)[:300], "error_type": type(error).__name__}
+
+
+def natural_result(event, tool, arguments):
+    """The unshortened result an inspection would return (or its error result), used only to size
+    shares before the batch is answered; nothing here is sent, logged or remembered."""
+    try:
+        if tool == "list_dir":
+            return inspect_directory(event, arguments)
+        return inspect_file(event, arguments)
+    except (OSError, ValueError, NotRegular) as error:
+        return inspection_error(error)
+
+
+def fair_shares(needs, room):
+    """Max-min fair split of `room` bytes: each request gets its full need when that is at most an
+    equal part of what is left after smaller needs, otherwise an equal part. Independent of order."""
+    shares, left = [0] * len(needs), max(room, 0)
+    for position, i in enumerate(sorted(range(len(needs)), key=lambda i: needs[i])):
+        shares[i] = min(needs[i], left // (len(needs) - position))
+        left -= shares[i]
+    return shares
+
+
+def fitted_result(event, tool, arguments, share, protocol, inspect_share=None):
+    """Run one inspection whose result fits `share` bytes of the next request (result_wire_size) and
+    `inspect_share` bytes of the inspection budget (result_bytes; default `share`).
 
     A file read is shortened (normal truncation with next_line) until it fits; content is
     never silently dropped. When no useful room remains, an error result tells the reviewer
     the evidence was not shown so it can ask rather than assume.
     """
+    inspect_share = share if inspect_share is None else inspect_share
     if tool == "list_dir":
         result = inspect_directory(event, arguments)
-        if result_wire_size(result, protocol) > share:
+        if result_wire_size(result, protocol) > share or result_bytes(result) > inspect_share:
             raise NoRoom("request budget leaves no room for this listing; evidence not shown")
         return result
-    cap = min(MAX_READ_BYTES, share)
-    for _ in range(6):
-        if cap < 256:
+    # The first read always runs (at least 256 bytes), so a missing or unreadable path reports its
+    # own error even when its share was sized to that small error result; only shortening below
+    # 256 bytes gives up.
+    cap = max(256, min(MAX_READ_BYTES, share, inspect_share))
+    for attempt in range(6):
+        if cap < 256 and attempt:
             break
         result = inspect_file(event, arguments, cap)
-        size = result_wire_size(result, protocol)
-        if size <= share:
+        wire, size = result_wire_size(result, protocol), result_bytes(result)
+        if wire <= share and size <= inspect_share:
             return result
-        cap = int(cap * share / size * 0.9)
+        cap = int(cap * min(share / wire, inspect_share / size) * 0.9)
     raise NoRoom("request budget leaves no room for more file content; evidence not shown")
 
 
@@ -1952,68 +1988,62 @@ def model_review(event, name, args, why):
                 fields["inspection_started"] = True
                 if inspections > MAX_INSPECTION_BATCH or fields["inspection_calls"] + inspections > MAX_INSPECTION_CALLS:
                     raise InspectionBudget("inspection call budget exceeded; requested batch not read")
-            results = []
-            # Remaining room for this turn's results: the next request must stay within
-            # MAX_REQUEST_BYTES less the nudge/final reserve, so reads are shortened to fit
-            # (normal truncation with next_line) and the room is shared across the batch.
             # The next request is this body plus the model's message and the results. Results must fit
-            # its per-request room (with inspection tools, the larger form) and leave the cumulative
-            # budget able to send it as the verdict turn.
+            # its per-request room (with inspection tools, the larger form, less the nudge/final
+            # reserve), leave the cumulative budget able to send it as the verdict turn, and keep every
+            # serialized result, errors included, within the review-wide MAX_INSPECTION_BYTES.
             following = json.loads(json.dumps(body))
             append_exchange(following, protocol, message, calls, [])
             attach_tools(following, protocol, TOOLS)
             capacity = min(MAX_REQUEST_BYTES - FIRST_REQUEST_RESERVE - len(wire_bytes(following)),
                            MAX_TOTAL_REQUEST_BYTES - fields["request_bytes"] - verdict_request_size(following, protocol) - 256)
-            base = 0
-            pending = sum(c["name"] in {"view_file", "list_dir"} for c in calls)
-            for call in calls:
+            # Room is shared by actual need, not call order: each result is first sized unshortened,
+            # then both budgets are split max-min fairly (fair_shares), so a batch that fits is
+            # answered whole in any order, and only results larger than their part are shortened
+            # (truncated, with next_line). A result that still cannot fit stops the review.
+            if any(c["name"] not in {"view_file", "list_dir", "submit_verdict"} for c in calls):
+                raise ValueError("unknown inspection tool")
+            natural = [{"error": MIXED} if c["name"] == "submit_verdict" else natural_result(event, c["name"], c["args"])
+                       for c in calls]
+            inspect_needs = [result_bytes(r) for r in natural]
+            wire_shares = fair_shares([result_wire_size(r, protocol) for r in natural], capacity)
+            inspect_shares = fair_shares(inspect_needs, MAX_INSPECTION_BYTES - total_bytes)
+            results, base = [], 0
+            for call, wire_share, inspect_share, inspect_need in zip(calls, wire_shares, inspect_shares, inspect_needs):
                 tool, arguments = call["name"], call["args"]
                 if tool == "submit_verdict":
-                    results.append({"error": MIXED})
-                    record["tools"].append({"name": tool, "result": {"error": MIXED}})
-                    continue
-                if tool not in {"view_file", "list_dir"}:
-                    raise ValueError("unknown inspection tool")
-                fields["inspection_calls"] += 1
-                try:
-                    if total_bytes >= MAX_INSPECTION_BYTES:
-                        raise InspectionBudget("inspection result byte budget exhausted")
-                    # The review-wide MAX_INSPECTION_BYTES stays a hard stop (below); only the
-                    # per-request room shortens reads.
-                    room = capacity - base
-                    # Each pending inspection also gets an equal part of the review-wide inspection bytes
-                    # still unspent (unused parts pass to later ones), and a read is shortened to it
-                    # (truncated, with next_line), so a later page of a long file arrives cut rather
-                    # than stopping the review. A result that cannot fit at all stops it.
-                    inspect_share = (MAX_INSPECTION_BYTES - total_bytes) // max(pending, 1)
-                    share = min(room // max(pending, 1), inspect_share)
+                    result = {"error": MIXED}
+                    record["tools"].append({"name": tool, "result": result})
+                else:
+                    fields["inspection_calls"] += 1
                     # A verified previously reviewed file is announced instead of re-sent; any miss
                     # (or no room for the notice) is ordinary inspection.
-                    result = reviewed_file_notice(event, tool, arguments, share, protocol)
+                    result = reviewed_file_notice(event, tool, arguments, min(wire_share, inspect_share), protocol)
                     if result is None:
                         try:
-                            result = fitted_result(event, tool, arguments, share, protocol)
-                        except NoRoom:
-                            if share == inspect_share:
+                            result = fitted_result(event, tool, arguments, wire_share, protocol, inspect_share)
+                            note_proposed_read(event.get("_memo"), result)
+                        except NoRoom as error:
+                            # Only when the review-wide inspection budget cut this result's part below its
+                            # need is this a budget stop; a full request leaves an error result instead.
+                            if inspect_share < inspect_need:
                                 raise InspectionBudget("inspection result byte budget exhausted; requested evidence not read")
-                            raise
-                        note_proposed_read(event.get("_memo"), result)
-                    size = len(json.dumps(result, ensure_ascii=False).encode())
-                    if size > MAX_INSPECTION_BYTES - total_bytes:
-                        raise InspectionBudget("inspection result byte budget exceeded; result not submitted")
-                    total_bytes += size
-                    fields["inspection_bytes"] = total_bytes
-                except (OSError, ValueError, NotRegular) as error:
-                    result = {"error": str(error)[:300], "error_type": type(error).__name__}
-                pending -= 1
+                            result = inspection_error(error)
+                        except (OSError, ValueError, NotRegular) as error:
+                            result = inspection_error(error)
+                if total_bytes + result_bytes(result) > MAX_INSPECTION_BYTES or base + result_wire_size(result, protocol) > capacity:
+                    raise InspectionBudget("inspection result byte budget exceeded; result not submitted")
+                total_bytes += result_bytes(result)
+                fields["inspection_bytes"] = total_bytes
                 base += result_wire_size(result, protocol)
-                # Content stays exclusively in the model conversation; logs record requests,
-                # errors, truncation and digests, not inspected text or directory entries.
-                record["tools"].append({"name": tool, "args": arguments,
-                                         "result": {k: v for k, v in result.items() if k not in {"content", "entries"}},
-                                         "result_wire_bytes": result_wire_size(result, protocol)})
-                record["files_shown"] = record.get("files_shown", 0) + int(bool(result.get("content")))
-                record["content_chars"] = record.get("content_chars", 0) + len(result.get("content", ""))
+                if tool != "submit_verdict":
+                    # Content stays exclusively in the model conversation; logs record requests,
+                    # errors, truncation and digests, not inspected text or directory entries.
+                    record["tools"].append({"name": tool, "args": arguments,
+                                             "result": {k: v for k, v in result.items() if k not in {"content", "entries"}},
+                                             "result_wire_bytes": result_wire_size(result, protocol)})
+                    record["files_shown"] = record.get("files_shown", 0) + int(bool(result.get("content")))
+                    record["content_chars"] = record.get("content_chars", 0) + len(result.get("content", ""))
                 results.append(result)
             append_exchange(body, protocol, message, calls, results)
         raise ValueError("turn budget exhausted")
