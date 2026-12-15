@@ -1322,6 +1322,11 @@ class InspectionBudget(Exception):
     """Review evidence was not fully inspected or submitted within fixed bounds."""
 
 
+class RequestFailed(Exception):
+    """The review request could not be built, sent or received for a reason other than an HTTP status
+    or a transport error. The message names only the original exception class, never its text."""
+
+
 def gateway_headers():
     """Parse AGY_LLM_GATEWAY_HEADERS (`Name: value`, separated by commas or line breaks)."""
     headers = {}
@@ -1497,9 +1502,12 @@ def post_review(url, headers, body, cafile, deadline, record=None, usage=None, r
       transport: transport_category of a failure without a status, when identifiable;
       seconds: elapsed seconds of the attempt; remaining_s: seconds left before the hard deadline when
         it ended (negative values are not clamped);
-      outcome: "ok", "retry", or "stop: <reason>" (status not transient, retry already used, under
-        RETRY_MIN_REMAINING_S remain, hard deadline, unusable response, unexpected error).
-    Response request IDs and other response headers are never recorded."""
+      outcome: "ok"; "retry" once the retry was actually sent; "retry not started" while it is
+        pending (left only if refitting failed); or "stop: <reason>": status not transient, retry
+        already used, under RETRY_MIN_REMAINING_S remain, hard deadline (during the attempt), hard
+        deadline before retry, retry over request byte budget, unusable response, request failed.
+    A request that cannot be built, sent or received for any other reason raises RequestFailed naming
+    only the exception class. Response request IDs and other response headers are never recorded."""
     handlers = [NoRedirect()]
     if cafile:
         handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=cafile)))
@@ -1507,12 +1515,20 @@ def post_review(url, headers, body, cafile, deadline, record=None, usage=None, r
     data = wire_bytes(body)
     attempts = 0
     log = record.setdefault("attempt_log", []) if record is not None else []
+    pending = None  # the failed attempt's entry while its planned retry has not been sent
     while True:
-        if usage is not None:
-            if len(data) > MAX_REQUEST_BYTES or usage.get("request_bytes", 0) + len(data) > MAX_TOTAL_REQUEST_BYTES:
+        over = usage is not None and (len(data) > MAX_REQUEST_BYTES
+                                      or usage.get("request_bytes", 0) + len(data) > MAX_TOTAL_REQUEST_BYTES)
+        late = clock() >= deadline  # never start an attempt after the hard deadline
+        if over or late:
+            if pending is not None:
+                pending["outcome"] = "stop: retry over request byte budget" if over else "stop: hard deadline before retry"
+            if over:
                 raise InspectionBudget("serialized request budget exceeded; evidence not submitted")
-        if clock() >= deadline:
-            raise ReviewTimeout()  # never start an attempt after the hard deadline
+            raise ReviewTimeout()
+        if pending is not None:
+            pending["outcome"] = "retry"  # only now is the retry actually sent
+            pending = None
         if usage is not None:
             usage["request_bytes"] = usage.get("request_bytes", 0) + len(data)
         attempts += 1
@@ -1526,34 +1542,43 @@ def post_review(url, headers, body, cafile, deadline, record=None, usage=None, r
             entry.update({"seconds": round(clock() - started, 2), "remaining_s": round(deadline - clock(), 2),
                           "outcome": outcome})
 
-        request = urllib.request.Request(url, data=data, method="POST", headers=headers)
         try:
+            request = urllib.request.Request(url, data=data, method="POST", headers=headers)
             # The socket timeout is a backstop; the SIGALRM hard deadline interrupts the attempt first.
             with opener.open(request, timeout=max(1.0, deadline - clock())) as response:
                 entry["status"] = response.status
-                reply = response.read(MAX_RESPONSE_BYTES + 1)
-            if len(reply) > MAX_RESPONSE_BYTES:
-                raise ValueError("model response exceeds byte limit")
-            reply = unique_json(reply)
+                raw = response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as error:
             entry["status"] = error.code
             last, transient = error, error.code in RETRY_STATUS
-            with contextlib.suppress(Exception):
+            try:
                 error.close()  # only the status is used; release the connection before any retry
+            except OSError:
+                pass
+            except ReviewTimeout:  # the deadline alarm is never swallowed by this cleanup
+                settle("stop: hard deadline")
+                raise
         except ReviewTimeout:
             settle("stop: hard deadline")
-            raise
-        except ValueError:
-            settle("stop: unusable response")
             raise
         except OSError as error:  # timeouts, refused or reset connections, TLS and DNS errors
             if transport_category(error):
                 entry["transport"] = transport_category(error)
             last, transient = error, True
-        except Exception:
-            settle("stop: unexpected error")
-            raise
+        except Exception as error:
+            # The request could not be built, sent or received (an invalid header value, a malformed
+            # endpoint, a broken HTTP exchange). Such messages can quote headers or the URL, so only
+            # the exception class is kept.
+            settle("stop: request failed")
+            raise RequestFailed(f"review request could not be completed ({type(error).__name__})") from None
         else:
+            try:
+                if len(raw) > MAX_RESPONSE_BYTES:
+                    raise ValueError("model response exceeds byte limit")
+                reply = unique_json(raw)
+            except ValueError:
+                settle("stop: unusable response")
+                raise
             settle("ok")
             return reply, attempts
         if not transient:
@@ -1564,13 +1589,21 @@ def post_review(url, headers, body, cafile, deadline, record=None, usage=None, r
             stop = f"under {RETRY_MIN_REMAINING_S}s remain"
         else:
             stop = None
-        settle("stop: " + stop if stop else "retry")
         if stop:
+            settle("stop: " + stop)
             raise last
-        sleep(1)
-        if refit is not None:
-            refit()
-            data = wire_bytes(body)
+        # Provisional until the retry is actually sent (top of the loop), which may still be prevented
+        # by the request byte budget or the deadline; the entry then names that reason.
+        settle("retry not started")
+        try:
+            sleep(1)
+            if refit is not None:
+                refit()
+                data = wire_bytes(body)
+        except ReviewTimeout:
+            entry["outcome"] = "stop: hard deadline before retry"
+            raise
+        pending = entry
 
 
 def on_alarm(signum, frame):

@@ -325,5 +325,116 @@ class ReviewTimingTest(unittest.TestCase):
                 self.assertEqual(len(self.stub.requests), 1)
 
 
+    # ------------------------------------------------------------------------------------------
+    # Request failure surfaces and retry accounting (review fixes)
+    # ------------------------------------------------------------------------------------------
+
+    def run_main(self, env, args=None):
+        """Run the hook's main() in-process with `env`; return (stdout text, decision, log text)."""
+        if self.log.exists():
+            self.log.unlink()
+        event = {"hookEventName": "PreToolUse", "conversationId": "conv-request", "cwd": str(self.work),
+                 "workspacePaths": [str(self.work)],
+                 "toolCall": {"name": "run_command", "id": "call_1",
+                              "args": args or {"CommandLine": "python3 tool.py", "BypassSandbox": True}}}
+        stdout = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("sys.stdin", io.StringIO(json.dumps(event))), mock.patch("sys.stdout", stdout):
+            self.hook.main()
+        return stdout.getvalue(), json.loads(stdout.getvalue())["decision"], self.log.read_text()
+
+    def test_request_setup_failures_never_expose_headers_or_endpoints(self):
+        """An invalid header value (synthetic carriage return), a scheme-less endpoint and a non-numeric port
+        fail as RequestFailed naming only the exception class, in stdout and in the decision log."""
+        cases = [
+            ("header with CR", {"AGY_LLM_GATEWAY_HEADERS": "X-Tenant: " + SECRETS[2] + "\rX-Injected: 1"}, None, "ValueError"),
+            ("scheme-less endpoint", {}, f"{SECRETS[0]}.invalid/{SECRETS[0]}", "ValueError"),
+            ("non-numeric port", {}, f"http://127.0.0.1:{SECRETS[0]}/{SECRETS[0]}", "InvalidURL"),
+        ]
+        for protocol in PROTOCOLS:
+            for label, extra, url, kind in cases:
+                with self.subTest(protocol=protocol, case=label):
+                    self.clock.now = self.hook.STARTED
+                    self.stub.requests.clear()
+                    env = {**self.env(protocol, url or f"{self.base_url}/{SECRETS[0]}"),
+                           "AGY_LLM_GATEWAY_API_KEY": SECRETS[1], **extra}
+                    stdout, decision, text = self.run_main(env)
+                    row = json.loads(text)
+                    self.assertEqual(decision, "force_ask")  # no inspection began
+                    self.assertEqual(row["failure"], f"RequestFailed: review request could not be completed ({kind})")
+                    self.assertEqual(row["rounds"][0]["attempt_log"][0]["outcome"], "stop: request failed")
+                    self.assertEqual(self.stub.requests, [])
+                    for secret in SECRETS:
+                        self.assertNotIn(secret, text)
+                        self.assertNotIn(secret, stdout)
+
+    def test_a_retry_blocked_by_the_request_budget_is_not_counted_as_a_retry(self):
+        """A timeout whose retry cannot be sent because the cumulative byte budget cannot carry it records that
+        reason; nothing counts as a retry and only one attempt was sent (large synthetic CJK action)."""
+        hook = self.hook
+        body = {"contents": [{"role": "user", "parts": [{"text": "文" * 20000}]}]}
+        size = len(hook.wire_bytes(body))
+        record, usage = {}, {"request_bytes": 0}
+        real_build = urllib.request.build_opener
+        with mock.patch.object(hook, "MAX_TOTAL_REQUEST_BYTES", size + size // 2), \
+                mock.patch.object(urllib.request, "build_opener",
+                                  lambda *h: ScriptedOpener(real_build(*h), [TimeoutError("timed out")])):
+            with self.assertRaises(hook.InspectionBudget):
+                hook.post_review(self.base_url, {}, body, None, self.clock.now + 45, record, usage)
+        self.assertEqual(record["attempt_log"], [{"attempt": 1, "transport": "timeout", "seconds": 0.0,
+                                                  "remaining_s": 45.0, "outcome": "stop: retry over request byte budget"}])
+        self.assertEqual((record["attempts"], usage["request_bytes"]), (1, size))
+        command = {"CommandLine": "echo " + "文" * 20000, "BypassSandbox": True}
+        for protocol in PROTOCOLS:
+            with self.subTest(protocol=protocol):
+                self.clock.now = self.hook.STARTED
+                self.stub.requests.clear()
+                real_build, script = urllib.request.build_opener, [TimeoutError("timed out")]
+                with mock.patch.dict(os.environ, self.env(protocol), clear=True), \
+                        mock.patch.object(hook, "MAX_TOTAL_REQUEST_BYTES", 120 * 1024), \
+                        mock.patch.object(urllib.request, "build_opener",
+                                          lambda *h: ScriptedOpener(real_build(*h), script)):
+                    decision, _, fields = hook.model_review({"cwd": str(self.work)}, "run_command", command, "test")
+                self.assertEqual(decision, "force_ask")
+                self.assertIn("serialized request budget exceeded", fields["failure"])
+                log = fields["rounds"][0]["attempt_log"]
+                self.assertEqual([a["outcome"] for a in log], ["stop: retry over request byte budget"])
+                self.assertEqual(fields["attempts"], 1)
+                self.assertNotIn("retries", fields)
+                self.assertNotIn("retries_recovered", fields)
+                self.assertEqual(self.stub.requests, [])  # the only attempt timed out before reaching the stub
+
+    def test_a_deadline_before_or_during_retry_cleanup_is_recorded_and_never_swallowed(self):
+        hook = self.hook
+        for protocol in PROTOCOLS:
+            with self.subTest(protocol=protocol, case="alarm during the retry pause"):
+                self.clock.now = self.hook.STARTED
+                self.stub.statuses = [503]
+
+                def alarm(seconds):
+                    raise hook.ReviewTimeout()
+                with mock.patch.object(hook, "sleep", alarm):
+                    decision, _, fields = self.review(protocol)
+                self.assertEqual(decision, "force_ask")
+                self.assertEqual(fields["rounds"][0]["attempt_log"][0]["outcome"], "stop: hard deadline before retry")
+                self.assertEqual(fields["deadline_stage"], "between requests")
+                self.assertNotIn("retries", fields)
+                self.assertEqual(len(self.stub.requests), 1)
+
+            with self.subTest(protocol=protocol, case="alarm while closing a transient HTTP error"):
+                self.clock.now = self.hook.STARTED
+                self.stub.requests.clear()
+
+                class AlarmOnClose(urllib.error.HTTPError):
+                    def close(self):
+                        raise hook.ReviewTimeout()
+                error = AlarmOnClose("http://127.0.0.1/", 503, "unavailable", {}, None)
+                decision, _, fields = self.review(protocol, [error])
+                self.assertEqual(decision, "force_ask")
+                self.assertEqual(fields["failure"], "deadline exhausted (45s)")
+                self.assertEqual(fields["rounds"][0]["attempt_log"][0]["outcome"], "stop: hard deadline")
+                self.assertEqual(fields["deadline_stage"], "backend request")
+                self.assertEqual(self.stub.requests, [])  # no retry was sent after the alarm
+
 if __name__ == "__main__":
     unittest.main()
