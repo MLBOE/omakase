@@ -973,8 +973,7 @@ def review_context(event, name, args, why, limits=None):
     records, start_omitted = event["_records"] if "_records" in event else read_transcript(event)
     calls = event["_calls"] if "_calls" in event else earlier_calls(attribute_trajectory(event, records), name, event.get("_original_args", args))
     history = recent_actions(calls, limits.get("history", MAX_HISTORY_CHARS))
-    terms = target_terms(name, event.get("_original_args", args))
-    turns, shown = select_user_turns(event, records, limits.get("user", 24000), terms)
+    turns, shown = select_user_turns(event, records, limits.get("user", 24000))
     prose = assistant_context(records, shown, limits.get("assistant", ASSISTANT_CONTEXT_CHARS))
     return {"action": {"tool": name, "args": {k: v for k, v in args.items() if k != "toolSummary"}},
             "cwd": event.get("cwd") or os.getcwd(), "workspaces": event.get("workspacePaths") or [],
@@ -982,7 +981,7 @@ def review_context(event, name, args, why, limits=None):
             "execution_environment": "persistent host; authorized effects policy",
             "recent_agent_actions": history, "transcript_start_omitted": start_omitted,
             "user_turns": turns, **({"preceding_assistant_context": prose} if prose else {}),
-            **delegated_context(event, records, limits.get("user", 24000), terms),
+            **delegated_context(event, records, limits.get("user", 24000)),
             "standing_instructions": standing_instructions(event, name, args, limits.get("instructions", 24000)),
             **({"context_reduced_to_fit_request": limits["reduced"]} if limits.get("reduced") else {})}
 
@@ -992,15 +991,15 @@ SYSTEM_WRAPPER = re.compile(r"<SYSTEM_MESSAGE>[ \t]*\n(.*?)\s*</SYSTEM_MESSAGE>"
 CONVERSATION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
-def delegated_context(event, records, budget=24000, terms=()):
+def delegated_context(event, records, budget=24000):
     """Task context the host actually stores for a delegated subagent, labeled by provenance.
 
     agy starts a subagent transcript with a SYSTEM_MESSAGE carrying the parent's prompt and no
     USER_INPUT. That text is returned as `delegated_task`: scope supplied by another agent, not
     owner authority. When the event names a different rootConversationId whose transcript is
     retained beside this one, that root's genuine user turns are returned as `root_user_turns`
-    so explicit owner limits still apply, selected like `user_turns` (`terms`: target_terms). Nothing
-    is returned for an ordinary conversation.
+    so explicit owner limits still apply, selected like `user_turns`. Nothing is returned for an
+    ordinary conversation.
     """
     if any(r.get("type") == "USER_INPUT" for r in records):
         return {}
@@ -1023,7 +1022,7 @@ def delegated_context(event, records, budget=24000, terms=()):
             result["root_transcript"] = "unavailable: the owner's root conversation is not readable here; earlier owner restrictions are unknown"
             return result
         root_records, omitted = read_transcript({"transcriptPath": str(root_path)})
-        turns, _, partial = bounded_user_turns({}, root_records, budget, terms)
+        turns, _, partial = bounded_user_turns({}, root_records, budget)
         if omitted:
             result["root_transcript"] = "start omitted: only the end of a long root conversation was read; earlier owner turns and restrictions are unknown"
         elif partial:
@@ -1043,107 +1042,48 @@ def genuine_user(record):
                 and record.get("source") in (None, "USER", "USER_EXPLICIT"))
 
 
-# Shell words and separators split a command into candidate target names (target_terms).
-COMMAND_WORD = re.compile(r"[^\s;|&<>()'\"`=,]+")
-# A word names a file when it has a path separator or a dotted extension (`deploy.sh`, `a/b`).
-FILE_LIKE = re.compile(r"/|\w\.\w")
-MIN_TARGET_TERM_CHARS = 4  # shorter names match too much ordinary prose to mark relevance
-
-
-def target_terms(name, args):
-    """Lowercase names of the action's target, used only to keep middle user turns that mention it.
-
-    Lexical, no command interpretation: a file tool's target file name, and for a command the file
-    names of its path-like or dotted words (`tools/deploy.sh` gives `deploy.sh`) plus the host of a
-    URL word. Names shorter than MIN_TARGET_TERM_CHARS are dropped. Returns a sorted list, possibly
-    empty, in which case user turn selection is the plain first/newest rule."""
-    if name == "read_file" or name in WRITE_TOOLS:
-        words = [args.get("Path") or args.get("TargetFile")]
-    elif name == "run_command":
-        words = [w for w in COMMAND_WORD.findall(str(args.get("CommandLine") or "")) if FILE_LIKE.search(w)]
-    else:
-        words = []
-    terms = set()
-    for word in words:
-        if not isinstance(word, str):
-            continue
-        if "://" in word:
-            with contextlib.suppress(ValueError):
-                terms.add(urllib.parse.urlsplit(word).hostname or "")
-        terms.add(word.rstrip("/").rsplit("/", 1)[-1])
-    return sorted(t.lower() for t in terms if len(t) >= MIN_TARGET_TERM_CHARS)
-
-
-def select_user_turns(event, records, budget=24000, terms=()):
+def select_user_turns(event, records, budget=24000):
     """Return (turns, shown): the bounded `user_turns` list, and for each rendered genuine turn the
     pair (its position in `turns`, its index in `records`), oldest first. Omission markers and the
     host lastUserInput fallback have no record, so they are absent from `shown`. See bounded_user_turns."""
-    return bounded_user_turns(event, records, budget, terms)[:2]
+    return bounded_user_turns(event, records, budget)[:2]
 
 
-# Marker for a run of omitted turns that follows a recovered target-relevant turn (bounded_user_turns).
-LATER_OMITTED = ("[{} later user turns omitted; restrictions unknown: they may withdraw, narrow or contradict "
-                 "the earlier turns shown above]")
-
-
-def bounded_user_turns(event, records, budget=24000, terms=()):
+def bounded_user_turns(event, records, budget=24000):
     """Return (turns, shown, partial) as in select_user_turns, plus `partial`: True when any genuine turn
     was omitted or cut to the per-turn cap, so the rendered turns are not the complete owner record.
 
     Only genuine_user records are candidates, each condensed to a per-turn cap (a cut is marked). The
     first turn is kept, then the newest turns, newest first, stopping at the first that does not fit,
-    exactly as without `terms`: the current request and recent restrictions always take priority. Only
-    the budget left after that may recover older middle turns whose full text mentions one of `terms`
-    (target_terms, case-insensitive), newest first, each with the genuine turns directly before and
-    after it; a turn is kept whole or not at all. Kept turns appear in chronological order, and each
-    run of omitted turns is replaced by a marker stating its count and that restrictions are unknown.
-    A run that follows a recovered turn always exists (the turn that stopped the newest run is
-    omitted) and uses LATER_OMITTED, so a recovered older permission is never shown as current."""
+    so the current request and recent restrictions always take priority. Kept turns appear in
+    chronological order, and the run of omitted turns between them is replaced by a marker stating its
+    count and that restrictions are unknown."""
     per_turn = max(min(12000, budget // 2), len(TRUNCATED) + 2)
     indexes = [i for i, r in enumerate(records) if genuine_user(r)]
     turns = [condense(records[i]["content"], per_turn) for i in indexes]
     if not turns:
         fallback = [condense(event["lastUserInput"], per_turn)] if event.get("lastUserInput") else []
         return fallback, [], bool(fallback) and fallback[0] != event["lastUserInput"]
-    kept, room, newest = {0}, budget - len(turns[0]), len(turns) - 1
-
-    def keep(k):
-        nonlocal room
-        if k in kept or len(turns[k]) > room:
-            return False
-        kept.add(k)
-        room -= len(turns[k])
-        return True
-    for k in range(newest, 0, -1):
-        if not keep(k):
+    kept, budget = [], budget - len(turns[0])
+    for k in range(len(turns) - 1, 0, -1):
+        if len(turns[k]) > budget:
             break
-    recovered = set()
-    if terms:
-        for k in range(newest - 1, 0, -1):
-            if k not in kept and any(t in str(records[indexes[k]]["content"]).lower() for t in terms) and keep(k):
-                recovered.add(k)
-                recovered.update(j for j in (k + 1, k - 1) if 0 < j < newest and keep(j))
-    result, shown, previous = [], [], -1
-    for k in sorted(kept):
-        if k - previous > 1:
-            gap = k - previous - 1
-            result.append(LATER_OMITTED.format(gap) if previous in recovered
-                          else f"[{gap} user turns omitted; restrictions unknown]")
-        shown.append((len(result), indexes[k]))
-        result.append(turns[k])
-        previous = k
-    partial = len(kept) < len(turns) or any(turns[k] != records[indexes[k]]["content"] for k in kept)
-    return result, shown, partial
+        kept.insert(0, k)
+        budget -= len(turns[k])
+    omitted = len(turns) - 1 - len(kept)
+    head = turns[:1] + ([f"[{omitted} user turns omitted; restrictions unknown]"] if omitted else [])
+    shown = [(0, indexes[0])] + [(len(head) + n, indexes[k]) for n, k in enumerate(kept)]
+    partial = bool(omitted) or any(turns[k] != records[indexes[k]]["content"] for k in [0, *kept])
+    return head + [turns[k] for k in kept], shown, partial
 
 
-def user_turns(event, records, budget=24000, terms=()):
-    """Bounded genuine user records, retaining first, newest and recoverable target-relevant turns with
-    omission markers (bounded_user_turns).
+def user_turns(event, records, budget=24000):
+    """Bounded genuine user records, retaining first and newest turns with omission markers.
 
     Host lastUserInput is fallback only. Relayed/quoted instructions remain visible
     as data for the adjudicator to distinguish; no assistant turn becomes authority.
     """
-    return select_user_turns(event, records, budget, terms)[0]
+    return select_user_turns(event, records, budget)[0]
 
 
 # Path B referent context: the agent message the owner saw right before replying. Each message
