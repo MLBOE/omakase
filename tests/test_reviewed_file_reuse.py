@@ -62,6 +62,7 @@ class ReuseTest(unittest.TestCase):
                     "AGY_LLM_GATEWAY_URL": f"http://127.0.0.1:{self.stub.server_port}/",
                     "AGY_LLM_GATEWAY_API_KEY": "test-key", "AGY_APPROVE_LOG": str(self.log)}
         self.script = self.scratch / "svg_figs.py"
+        self.EDIT = {"Path": str(self.scratch / "notes.md"), "Content": "Figures come from svg_figs.py."}
         self.transcript = self.tmp / "transcript_full.jsonl"  # absent unless a test writes it
 
     def run_hook(self, args, name="run_command", conversation=CONV, **fields):
@@ -78,11 +79,11 @@ class ReuseTest(unittest.TestCase):
         args = {"Path": str(path or self.script), "Content": content, "Overwrite": True, **extra}
         return self.run_hook(args, name="write_file", conversation=conversation)
 
-    def run_script(self, command=None, replies=None, conversation=CONV):
+    def run_edit(self, replies=None, conversation=CONV):
+        """A reviewed file-tool action that may reuse remembered files but, being an edit, records none."""
         self.stub.requests.clear()
         self.stub.replies = replies if replies is not None else [verdict()]
-        return self.run_hook({"CommandLine": command or f"python3 {self.script}", "BypassSandbox": True},
-                             conversation=conversation)
+        return self.run_hook(self.EDIT, name="edit_file", conversation=conversation)
 
     def entry(self):
         return json.loads(self.log.read_text().splitlines()[-1])
@@ -174,44 +175,44 @@ class ReuseTest(unittest.TestCase):
 
     # --- reuse -------------------------------------------------------------------------------
 
-    def view(self, path=None, command=None, conversation=CONV):
-        """A command review in which the reviewer reads the file once; returns that read's result."""
+    def view(self, path=None, conversation=CONV):
+        """A file-tool review in which the reviewer reads the file once; returns that read's result."""
         path = path or self.script
-        self.assertEqual(self.run_script(command or f"python3 {path}", [[read(path)], verdict()], conversation), "auto_approve")
+        self.assertEqual(self.run_edit([[read(path)], verdict()], conversation), "auto_approve")
         return self.responses(1)[0]
 
-    def test_same_conversation_unchanged_file_gets_a_notice_not_its_bytes_and_the_command_is_still_reviewed(self):
+    def test_same_conversation_unchanged_file_gets_a_notice_not_its_bytes_and_the_action_is_still_reviewed(self):
         self.record_and_land()
         notice = self.view()
         self.assertEqual(notice, {"path": os.path.realpath(self.script), "previously_reviewed": True,
                                   "sha256": hashlib.sha256(SCRIPT.encode()).hexdigest(), "bytes": len(SCRIPT.encode()),
                                   "note": load_hook().REUSE_NOTE})
         self.assertIn("not approval of this action", notice["note"])
-        # The command itself is the reviewed action, with its ordinary evidence; nothing is announced unsolicited.
+        # The edit itself is the reviewed action, with its ordinary evidence; nothing is announced unsolicited.
         context = self.context()
-        self.assertEqual(context["action"], {"tool": "run_command", "args": {"CommandLine": f"python3 {self.script}", "BypassSandbox": True}})
-        self.assertEqual(context["why_reviewed"], "command runs outside the terminal sandbox")
+        self.assertEqual(context["action"], {"tool": "edit_file", "args": self.EDIT})
+        self.assertEqual(context["why_reviewed"], "file effects and applicable restrictions")
         self.assertNotIn("previously_reviewed", self.stub.requests[0]["raw_text"])
         self.assertNotIn(MARKER, self.sent())
         entry = self.entry()
         self.assertEqual((entry["path"], entry["verdict"]), ("model", "approve"))
         self.assertEqual(entry["reviewed_file_notices"], 1)
-        # Reuse is content evidence only: the model's verdict on the command still decides.
+        # Reuse is content evidence only: the model's verdict on the action still decides.
         for answer, expected in (("deny", "deny"), ("ask", "force_ask")):
             with self.subTest(answer=answer):
-                self.assertEqual(self.run_script(replies=[[read(self.script)], decision(answer)]), expected)
+                self.assertEqual(self.run_edit([[read(self.script)], decision(answer)]), expected)
                 self.assertTrue(self.responses(1)[0]["previously_reviewed"])
         # A failed review is not rescued by a hit either: #189's post-inspection technical stop applies.
         self.stub.requests.clear()
         self.stub.replies = [[read(self.script)]]
         self.stub.reply = "no verdict"
-        self.assertEqual(self.run_hook({"CommandLine": f"python3 {self.script}", "BypassSandbox": True}), "deny")
+        self.assertEqual(self.run_hook(self.EDIT, name="edit_file"), "deny")
         self.assertTrue(self.entry()["technical_stop"])
         self.assertEqual(self.entry()["verdict"], None)
 
     def test_requested_view_gets_a_notice_first_and_content_when_asked_again(self):
         self.record_and_land()
-        self.assertEqual(self.run_script("make figures", [[read(self.script)], [read(self.script)], verdict()]), "auto_approve")
+        self.assertEqual(self.run_edit([[read(self.script)], [read(self.script)], verdict()]), "auto_approve")
         notice = self.responses(1)[0]
         self.assertTrue(notice["previously_reviewed"])
         self.assertNotIn("content", notice)
@@ -226,9 +227,89 @@ class ReuseTest(unittest.TestCase):
         for protocol in ("genai", "openai"):
             with self.subTest(protocol=protocol):
                 self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
-                self.assertEqual(self.run_script("make figures", [[read(self.script)], verdict()]), "auto_approve")
+                self.assertEqual(self.run_edit([[read(self.script)], verdict()]), "auto_approve")
                 self.assertIn("previously_reviewed", self.stub.requests[1]["raw_text"])
                 self.assertNotIn(MARKER, self.sent())
+
+    # --- command reviews always see the script's current contents ------------------------------
+
+    def command_review(self, hook, replies):
+        """An in-process command review on a fake clock; returns (decision, log fields)."""
+        self.stub.requests.clear()
+        self.stub.replies = replies
+        event = {"conversationId": CONV, "cwd": str(self.work), "workspacePaths": [str(self.work)],
+                 "transcriptPath": str(self.transcript)}
+        result, _, fields = hook.decide(event, "run_command", {"CommandLine": f"python3 {self.script}", "BypassSandbox": True})
+        return result, fields
+
+    def fake_clock_hook(self):
+        """The hook module on a clock that moves only when the stand-in advances it while answering."""
+        hook, now = self.module(), [1000.0]
+        for patcher in (mock.patch.dict(os.environ, self.env),
+                        mock.patch.multiple(hook, STARTED=now[0], clock=lambda: now[0],
+                                            sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        def restart(**seconds_by_request):  # r1=26: 26 s pass while request 1 is answered
+            now[0] = hook.STARTED
+            self.stub.before_reply = {int(k[1:]): (lambda s=s: now.__setitem__(0, now[0] + s))
+                                      for k, s in seconds_by_request.items()}
+        return hook, restart
+
+    def offered(self, index):
+        tools = self.stub.requests[index]["body"]["tools"]
+        return [f["name"] for t in tools for f in t.get("functionDeclarations", [])] or [t["function"]["name"] for t in tools]
+
+    def test_command_review_sees_a_remembered_script_before_every_kind_of_verdict_only_turn(self):
+        """The reviewer may get no second read after its first one: a slow reply, a transient retry, a nudge
+        or the turn limit makes the next request verdict-only. The script's current contents are already there."""
+        self.record_and_land()
+        (self.work / "other.txt").write_text("synthetic\n")
+        other, script = [read("other.txt")], [read(self.script)]
+        cases = (  # label, seconds per request, statuses, replies, index of the verdict-only request
+            ("slow first reply", {"r1": 26}, [], [script, verdict()], 1),
+            ("retry of the next turn", {"r2": 26}, [200, 503, 200], [script, verdict()], 2),
+            ("nudge after a text reply", {}, [], [script, "thinking", verdict()], 2),
+            ("read on the last inspection turn", {}, [], [other, other, script, verdict()], 3))
+        for protocol in ("genai", "openai"):
+            self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+            hook, restart = self.fake_clock_hook()
+            for label, seconds, statuses, replies, final in cases:
+                with self.subTest(protocol=protocol, case=label):
+                    restart(**seconds)
+                    self.stub.statuses = list(statuses)
+                    decided, fields = self.command_review(hook, list(replies))
+                    self.assertEqual((decided, fields["verdict"]), ("auto_approve", "approve"))
+                    self.assertEqual(len(self.stub.requests), final + 1)
+                    self.assertEqual(self.offered(final), ["submit_verdict"])
+                    shown = self.responses(final)[-1]
+                    self.assertEqual((shown["content"], shown["truncated"]), (SCRIPT, False))
+                    self.assertNotIn("previously_reviewed", self.sent())
+                    self.assertNotIn("reviewed_file_notices", fields)
+                    self.assertNotIn(MARKER, json.dumps(fields))  # telemetry still carries no file text
+
+    def test_command_review_of_a_remembered_script_stays_bounded_and_decided_by_the_model(self):
+        content = "".join(f"# {i:05d} {MARKER} " + "x" * 80 + "\n" for i in range(1500))  # over one 96 KiB page
+        data = content.encode()
+        self.script.write_bytes(data)
+        for protocol in ("genai", "openai"):
+            self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
+            hook, restart = self.fake_clock_hook()
+            hook.memo_record(CONV, os.path.realpath(self.script), hashlib.sha256(data).hexdigest(), len(data))
+            # The earlier approval of the write decides nothing about running it.
+            for answer, expected in (("ask", "force_ask"), ("deny", "deny")):
+                with self.subTest(protocol=protocol, answer=answer):
+                    restart(r1=26)
+                    decided, fields = self.command_review(hook, [[read(self.script)], decision(answer)])
+                    self.assertEqual((decided, fields["verdict_turn_for_time"]), (expected, 2))
+                    page = self.responses()[0]  # a cut page says so: the rest is visibly not inspected
+                    self.assertTrue(page["truncated"])
+                    self.assertEqual(page["next_line"], page["EndLine"] + 1)
+                    self.assertEqual(page["content"], "".join(content.splitlines(keepends=True)[:page["EndLine"]]))
+                    self.assertLessEqual(len(page["content"].encode()), hook.MAX_READ_BYTES)
+                    self.assertLessEqual(fields["inspection_bytes"], hook.MAX_INSPECTION_BYTES)
+                    self.assertTrue(all(r["raw_bytes"] <= hook.MAX_REQUEST_BYTES for r in self.stub.requests))
 
     # --- misses fall back to ordinary inspection ---------------------------------------------
 
@@ -313,7 +394,7 @@ class ReuseTest(unittest.TestCase):
                 self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
                 firsts = {}
                 for conversation in (CONV, OTHER):  # with and without a verified entry for the named file
-                    self.assertEqual(self.run_script(replies=[verdict()], conversation=conversation), "auto_approve")
+                    self.assertEqual(self.run_edit([verdict()], conversation), "auto_approve")
                     firsts[conversation] = self.stub.requests[0]["raw_text"].replace(OTHER, CONV)
                 self.assertEqual(firsts[CONV], firsts[OTHER])
         # A notice is used once per review and only where it is smaller than the file; otherwise ordinary
@@ -351,7 +432,7 @@ class ReuseTest(unittest.TestCase):
             for order in ((cached, fresh), (fresh, cached)):
                 with self.subTest(protocol=protocol, first=order[0].name):
                     self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
-                    self.assertEqual(self.run_script("make all", [[read(p) for p in order], verdict()]), "auto_approve")
+                    self.assertEqual(self.run_edit([[read(p) for p in order], verdict()]), "auto_approve")
                     results = {Path(r["path"]).name: r for r in self.responses(1)}
                     self.assertTrue(results["cached.py"]["previously_reviewed"])
                     self.assertNotIn("content", results["cached.py"])
@@ -371,7 +452,7 @@ class ReuseTest(unittest.TestCase):
         self.assertEqual(self.write(path=figure), "auto_approve")
         figure.write_text(SCRIPT)
         missing = self.work / "figure.py"
-        self.assertEqual(self.run_script(f"python3 {missing}", [[read(missing)], verdict()]), "auto_approve")
+        self.assertEqual(self.run_edit([[read(missing)], verdict()]), "auto_approve")
         self.assertNotIn("previously_reviewed", self.sent())
         self.assertEqual(self.responses(1)[0]["error_type"], "FileNotFoundError")
         missing.write_text(SCRIPT)  # identical bytes at a different path are still not the reviewed file
@@ -452,7 +533,7 @@ class ReuseTest(unittest.TestCase):
         for protocol in ("genai", "openai"):
             with self.subTest(protocol=protocol):
                 self.env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] = protocol
-                self.assertEqual(self.run_script(replies=[[read(self.script)], verdict()]), "auto_approve")
+                self.assertEqual(self.run_edit([[read(self.script)], verdict()]), "auto_approve")
                 body = self.stub.requests[0]["body"]
                 text = body["contents"][0]["parts"][0]["text"] if protocol == "genai" else body["messages"][1]["content"]
                 history = json.loads(text)["recent_agent_actions"]

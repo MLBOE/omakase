@@ -95,10 +95,10 @@ WRITE_TOOLS = {"write_file", "edit_file", "write_to_file", "create_file", "repla
 # Same-conversation reuse of a reviewed write (README "Reviewed file reuse"). When a model review
 # approves a write_file whose complete Content it was shown, the target's canonical path and the
 # SHA-256 of Content's UTF-8 bytes are remembered for that conversation in private local state. When
-# a later review in the same conversation asks view_file for that exact resolved file, it is told,
-# instead of being sent the bytes again, that the file's current bytes are verified identical to that
-# approved content. This is evidence about file contents only: it never decides an action and never
-# skips a review.
+# a later file-tool review in the same conversation asks view_file for that exact resolved file, it is
+# told, instead of being sent the bytes again, that the file's current bytes are verified identical to
+# that approved content. This is evidence about file contents only: it never decides an action and never
+# skips a review. Command reviews never reuse: they always read the current contents (see reviewed).
 WRITE_FILE_KEYS = {"Path", "TargetFile", "Content", "Overwrite", "Append", "toolSummary"}  # all with known meaning
 MEMO_MAX_FILE_BYTES = 4 * MAX_PROPOSED_CHARS  # largest UTF-8 encoding of a reviewable proposed text
 MEMO_MAX_ENTRIES = 64  # files remembered per conversation; the oldest recorded are dropped first
@@ -2305,7 +2305,11 @@ def record_reviewed_write(event, memo, name, args):
 
 
 def reviewed(event, name, args, why, fields):
-    memo = new_memo(event)
+    # A command may execute what its reviewer reads, and approval of the earlier write did not cover
+    # running it. A notice would leave those effects unexamined whenever the next request turns out
+    # verdict-only (slow reply, retry, nudge, turn or byte limit), so a command review has no reuse
+    # state: its first view_file is ordinary bounded inspection. Commands never record writes either.
+    memo = None if name == "run_command" else new_memo(event)
     if memo is not None:
         event = {**event, "_memo": memo}
     decision, reason, extra = model_review(event, name, args, why)
