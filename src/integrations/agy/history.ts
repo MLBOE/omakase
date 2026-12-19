@@ -1,0 +1,251 @@
+import { dirname, join, basename } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { read } from "../../core/paths.js";
+import { parse, object, chars, shorten, type Fields, type Limits } from "../../core/types.js";
+import { attribute, uuid, type RecordEntry } from "./trajectory.js";
+
+function transcript(path: string) {
+  const records: RecordEntry[] = [];
+  let omitted = false;
+  try {
+    const { data, partial } = read(path, 4194304, true);
+    omitted = partial;
+    for (const line of data
+      .toString()
+      .split("\n")
+      .slice(partial ? 1 : 0)) {
+      if (!line.trim()) continue;
+      try {
+        const r = parse(line);
+        if (
+          !object(r) ||
+          typeof r.type !== "string" ||
+          (r.tool_calls !== undefined && (!Array.isArray(r.tool_calls) || !r.tool_calls.every(object)))
+        )
+          throw Error();
+        records.push(r as RecordEntry);
+      } catch {
+        omitted = true;
+        records.push({ type: "UNKNOWN" });
+      }
+    }
+    return { records, omitted, available: true };
+  } catch {
+    return { records, omitted: true, available: false };
+  }
+}
+function turns(records: RecordEntry[], limit: number, fallback?: string) {
+  const max = Math.min(12000, Math.floor(limit / 2));
+  const all = records.flatMap((r, index) =>
+    r.type === "USER_INPUT" &&
+    [undefined, null, "USER", "USER_EXPLICIT"].includes(r.source as string) &&
+    typeof r.content === "string" &&
+    r.content
+      ? [{ index, text: shorten(r.content, max) }]
+      : [],
+  );
+  if (!all.length) return { texts: fallback ? [shorten(fallback, max)] : [], shown: [], partial: !!fallback };
+  const kept = [all[0]];
+  let room = limit - chars(all[0].text);
+  for (let i = all.length - 1; i > 0; i--) {
+    const size = chars(all[i].text);
+    if (size > room) break;
+    kept.push(all[i]);
+    room -= size;
+  }
+  kept.sort((a, b) => a.index - b.index);
+  const omitted = all.length - kept.length;
+  const texts = kept.map((x) => x.text);
+  if (omitted) texts.splice(1, 0, `[${omitted} user turns omitted; restrictions unknown]`);
+  const shown = kept.map(({ index }, k) => ({ index, position: k && omitted ? k + 1 : k }));
+  return { texts, shown, partial: !!omitted || kept.some((x) => x.text !== records[x.index].content) };
+}
+function outcome(name: unknown, r: RecordEntry) {
+  if (r.status === "RUNNING") return "running in the background, not finished";
+  if (r.status === "CANCELED") return "canceled";
+  if (r.status === "ERROR") return "error";
+  if (r.status !== "DONE") return;
+  const text = String(r.content ?? ""),
+    code = /\bCommand exited with code (-?\d+)/.exec(text);
+  if (name === "run_command")
+    return code
+      ? `exit ${code[1]}`
+      : text.includes("output was truncated")
+        ? "finished; exit status not shown"
+        : undefined;
+  return code ? undefined : "done";
+}
+function compact(x: unknown): unknown {
+  if (typeof x === "string") return shorten(x, 4000);
+  if (Array.isArray(x)) return x.map(compact);
+  if (object(x))
+    return Object.fromEntries(
+      Object.entries(x)
+        .filter(([k]) => k !== "toolSummary")
+        .map(([k, v]) => [k, compact(v)]),
+    );
+  return x;
+}
+function steps(records: RecordEntry[], verified: Set<RecordEntry>, name: string, args: Fields) {
+  const byStep = new Map<number, RecordEntry[]>(),
+    claims = new Map<number, RecordEntry[]>();
+  const planners = records.filter((r) => r.type === "PLANNER_RESPONSE");
+  for (const r of records) {
+    const s = r.step_index;
+    if (typeof s !== "number" || !Number.isSafeInteger(s) || s < 0) continue;
+    const group = byStep.get(s) ?? [];
+    group.push(r);
+    byStep.set(s, group);
+    if (r.type === "PLANNER_RESPONSE")
+      for (let i = 0; i < (r.tool_calls?.length ?? 0); i++) {
+        const key = s + i + 1,
+          list = claims.get(key) ?? [];
+        list.push(r);
+        claims.set(key, list);
+      }
+  }
+  function completion(p: RecordEntry, i: number) {
+    if (p.step_index === undefined) return;
+    const key = p.step_index + i + 1,
+      known = verified.has(p);
+    const all = byStep.get(key) ?? [],
+      owners = claims.get(key) ?? [];
+    if ((known ? owners.filter((o) => verified.has(o)) : owners).length !== 1) return;
+    const group = known ? all.filter((r) => verified.has(r)) : all;
+    if (
+      new Set(group.map((r) => r.created_at)).size !== 1 ||
+      group.some((r) => r.type !== "GENERIC" || verified.has(r) !== known)
+    )
+      return;
+    return group.findLast((r) => r.status !== "RUNNING") ?? group.at(-1);
+  }
+  const actions: Fields[] = [];
+  for (const planner of planners) {
+    const calls = planner.tool_calls ?? [];
+    const current =
+      planner === planners.at(-1) &&
+      calls.some(
+        (c, i) =>
+          c.name === name &&
+          isDeepStrictEqual(c.args, args) &&
+          !["DONE", "ERROR", "CANCELED"].includes(String(completion(planner, i)?.status)),
+      );
+    for (const [i, c] of calls.entries()) {
+      const r = completion(planner, i),
+        result = r && outcome(c.name, r);
+      if (current && (!result || r?.status === "RUNNING")) continue;
+      const entry = {
+        tool: c.name,
+        args: compact(c.args ?? {}),
+        result: result ?? "execution not confirmed",
+      };
+      if (chars(JSON.stringify(entry)) > 8000) entry.args = shorten(JSON.stringify(c.args ?? {}), 4000);
+      actions.push(entry);
+    }
+  }
+  function prose(index: number) {
+    const last = records[index].step_index;
+    if (last === undefined || byStep.get(last)?.length !== 1) return;
+    let expected = last;
+    const seen = new Set<number>(),
+      allowed = new Set<number>();
+    for (let i = index - 1; i >= 0; i--) {
+      const r = records[i],
+        s = r.step_index;
+      if (s === undefined) return;
+      if (r.type === "GENERIC") {
+        seen.add(s);
+        continue;
+      }
+      if (
+        r.type !== "PLANNER_RESPONSE" ||
+        (r.source != null && r.source !== "MODEL") ||
+        byStep.get(s)?.length !== 1 ||
+        s + 1 + (r.tool_calls?.length ?? 0) !== expected
+      )
+        return;
+      for (let k = s + 1; k < expected; k++) {
+        if (claims.get(k)?.length !== 1 || (byStep.has(k) && !completion(r, k - s - 1))) return;
+        allowed.add(k);
+      }
+      expected = s;
+      if (r.content != null && typeof r.content !== "string") return;
+      if (r.content?.trim()) return [...seen].every((n) => allowed.has(n)) ? r.content.trim() : undefined;
+    }
+  }
+  return { actions, prose };
+}
+export async function history(event: Fields, name: string, args: Fields) {
+  const path = String(event.transcriptPath ?? ""),
+    { records, omitted } = transcript(path);
+  const { actions, prose } = steps(records, await attribute(path, records, outcome), name, args);
+  const delegated = !records.some((r) => r.type === "USER_INPUT");
+  const first = records[0];
+  const task =
+    delegated &&
+    first?.type === "SYSTEM_MESSAGE" &&
+    (first.step_index ?? 0) === 0 &&
+    typeof first.content === "string"
+      ? shorten(
+          /<SYSTEM_MESSAGE>\s*\n([\s\S]*?)<\/SYSTEM_MESSAGE>/.exec(first.content)?.[1]?.trim() ??
+            first.content,
+          12000,
+        )
+      : undefined;
+  const id = String(event.rootConversationId ?? ""),
+    own = dirname(dirname(dirname(path)));
+  const root =
+    delegated &&
+    uuid.test(id) &&
+    id !== event.conversationId &&
+    basename(own) === event.conversationId &&
+    path.endsWith("/.system_generated/logs/transcript_full.jsonl")
+      ? transcript(join(dirname(own), id, ".system_generated/logs/transcript_full.jsonl"))
+      : undefined;
+  return (limits: Limits) => {
+    const user = turns(
+      records,
+      limits.user,
+      task ? undefined : typeof event.lastUserInput === "string" ? event.lastUserInput : undefined,
+    );
+    const parent = root && turns(root.records, limits.user);
+    const recent: unknown[] = [],
+      assistant: unknown[] = [];
+    let room = limits.history;
+    for (let i = actions.length - 1; i >= 0; i--) {
+      room -= chars(JSON.stringify(actions[i]));
+      if (room < 0) {
+        recent.unshift(`[${i + 1} older calls omitted]`);
+        break;
+      }
+      recent.unshift(actions[i]);
+    }
+    room = limits.assistant;
+    for (const { index, position } of user.shown.reverse()) {
+      const text = prose(index);
+      if (!text) continue;
+      const size = chars(JSON.stringify(text));
+      if (size > room || size > 12000)
+        assistant.unshift(`[prose before user_turns ${position} omitted; referent unknown]`);
+      else {
+        room -= size;
+        assistant.unshift({ user_turn_index: position, assistant_prose: text });
+      }
+    }
+    return {
+      user_turns: user.texts,
+      transcript_start_omitted: omitted || user.partial,
+      recent_agent_actions: recent,
+      preceding_assistant_context: assistant.length ? assistant : undefined,
+      delegated_task: task,
+      root_user_turns: parent?.texts,
+      root_transcript: root
+        ? !root.available
+          ? "unavailable"
+          : root.omitted || parent?.partial
+            ? "partial; restrictions unknown"
+            : "complete"
+        : undefined,
+    };
+  };
+}
