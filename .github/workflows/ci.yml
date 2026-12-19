@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.x
+          cache: npm
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Biome
+        run: npm run lint
+      - name: Clean build
+        run: npm run build
+      - name: Public hygiene
+        run: npm run hygiene
+      - name: Contract tests
+        run: >-
+          node --test
+          --test-skip-pattern='^isolated eval proxy attests resolved (openai|genai) and withholds outside tree$'
+          tests/*.test.mjs
+      - name: Synthetic Pi SDK, print, RPC and TUI
+        env:
+          PI_SKIP_VERSION_CHECK: "1"
+        run: >-
+          node --test
+          --test-skip-pattern='^stalled in-process reviewer fails closed at its deadline$'
+          tests/pi.smoke.mjs
+      - name: Package and clean install
+        run: node tests/package.mjs

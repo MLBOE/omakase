@@ -21,6 +21,8 @@ For another integration, keep source authentication, target resolution, shortcut
 
 ## Disposable checks
 
+[GitHub Actions](../.github/workflows/ci.yml) builds once on Linux and Node 22, runs the contract suite and synthetic Pi SDK, print, RPC and terminal checks, then verifies the dry-run package manifest, tarball, offline install and installed `omakase --check-config`. The CI commands skip the two eval proxy contracts that need Bubblewrap and the Pi smoke that waits for the full review deadline. The full commands below also cover those cases, the agy streaming deadlines and the installed agy host smoke. Live evaluations require a separate opt-in.
+
 Use a clean archive, Linux with Bubblewrap and Node 22.21+ (within Node 22) or 24.5+. The TLS fixture requires OpenSSL. The Pi terminal checks require `script` and a working pseudo-terminal. Supply the installed agy executable's absolute path before resetting HOME. The lockfile pins Pi 1.10.0 for the SDK and default CLI. To check an installed CLI instead, pass its absolute executable via `PI_CLI`. Use a fresh temporary directory for every run.
 
 ```sh
