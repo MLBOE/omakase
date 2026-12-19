@@ -4,6 +4,7 @@ import { instructions } from "../../core/paths.js";
 import { object, check, type Fields, type Outcome, shorten } from "../../core/types.js";
 import { location } from "./paths.js";
 import { history } from "./history.js";
+import { uuid } from "./trajectory.js";
 import { reuse } from "./state.js";
 const writes = new Set([
   "write_file",
@@ -27,7 +28,7 @@ export function decisionFor(result: Outcome, mutating: boolean): Decision {
 }
 export async function decide(event: unknown, deadline: number): Promise<Result> {
   check(object(event) && object(event.toolCall));
-  const { name, args: input, id } = event.toolCall;
+  const { name, args: input } = event.toolCall;
   check(typeof name === "string" && name && object(input));
   const command = name === "run_command",
     write = writes.has(name);
@@ -44,7 +45,14 @@ export async function decide(event: unknown, deadline: number): Promise<Result> 
       (typeof target === "string" && target && (!("TargetFile" in input) || target === input.TargetFile)),
   );
   const loc = location(event, target as string | undefined);
-  const audit = { tool: name, conversation: event.conversationId, call: id, step: event.stepIdx };
+  const audit = {
+    tool: name,
+    conversation:
+      typeof event.conversationId === "string" && uuid.test(event.conversationId)
+        ? event.conversationId
+        : undefined,
+    step: Number.isSafeInteger(event.stepIdx) ? event.stepIdx : undefined,
+  };
   if (!command && loc.ordinary(write))
     return {
       decision: "auto_approve",

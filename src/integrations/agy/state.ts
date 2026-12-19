@@ -18,7 +18,7 @@ export function log(row: Fields) {
     const out = fs.openSync(file, O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_NOFOLLOW, 0o600);
     try {
       const info = fs.fstatSync(out);
-      check(info.isFile() && info.nlink === 1 && info.uid === process.geteuid?.());
+      check(info.isFile() && info.nlink === 1 && info.uid === process.geteuid?.() && !(info.mode & 0o077));
       fs.writeSync(out, `${JSON.stringify({ time: new Date().toISOString(), ...row })}\n`);
     } finally {
       fs.closeSync(out);

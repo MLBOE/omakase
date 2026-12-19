@@ -1,4 +1,5 @@
 // Run from a disposable installation with an empty HOME and the pinned Pi runtime (README).
+import { fixture } from "./support.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createInterface } from "node:readline";
@@ -34,9 +35,13 @@ let inspect;
 let onReview;
 const server = createServer(async (req, res) => {
   let data = "";
+  req.setEncoding("utf8");
   for await (const chunk of req) data += chunk;
   requests.push(JSON.parse(data));
   onReview?.();
+  if (decision === "timeout") return;
+  if (decision === "malformed" || (decision === "partial" && requests.length === 2)) return res.end("{");
+  if (decision === "partial") inspect = resolve(cwd, "note");
   const fn = inspect
     ? { name: "view_file", args: { Path: inspect } }
     : {
@@ -59,7 +64,8 @@ writeFileSync(process.env.OMAKASE_CONFIG, JSON.stringify(config));
 const modelRuntime = await ModelRuntime.create({ refreshOnCreate: false, allowModelNetwork: false });
 const faux = fauxProvider();
 modelRuntime.registerNativeProvider(faux.provider);
-const path = process.env.PI_EXTENSION ?? resolve(import.meta.dirname, "../dist/integrations/pi/index.js");
+const path = process.env.PACKAGE_ROOT ?? resolve(import.meta.dirname, "..");
+const entry = resolve(path, "dist/integrations/pi/index.js");
 async function loadExtension(settingsManager) {
   const loader = new DefaultResourceLoader({
     cwd,
@@ -83,7 +89,7 @@ const { session, extensionsResult } = await createAgentSession({
   tools: ["bash", "read", "edit", "write", "ls", "grep", "find", "powershell"],
 });
 assert.deepEqual(extensionsResult.errors, []);
-assert.ok(session.extensionRunner.getExtensionPaths().includes(path));
+assert.ok(session.extensionRunner.getExtensionPaths().includes(entry));
 await session.bindExtensions({});
 after(() => session.dispose());
 let end;
@@ -91,12 +97,12 @@ session.subscribe((event) => {
   if (event.type === "tool_execution_end") end = event;
 });
 
-async function call(tool, args, verdict, source = "interactive") {
+async function call(tool, args, verdict, source = "interactive", prompt = "Review this synthetic call.") {
   decision = verdict;
   end = undefined;
   requests.length = 0;
   faux.setResponses([fauxAssistantMessage(fauxToolCall(tool, args)), fauxAssistantMessage("done")]);
-  await session.prompt(source === "interactive" ? "Review this synthetic call." : "INJECTED", { source });
+  await session.prompt(source === "interactive" ? prompt : "INJECTED", { source });
   assert.equal(end?.toolName, tool);
   return end;
 }
@@ -206,7 +212,13 @@ test("headless asks and denials stop before tools run", async () => {
 
 test("confirmation must be true, no UI override on denial or backend failure", async () => {
   let prompts = 0;
-  const write = (verdict) => call("write", { path: "confirmed", content: "ok" }, verdict);
+  let attempt = 0;
+  const write = async (verdict) => {
+    const path = `confirmed-${attempt++}`;
+    const result = await call("write", { path, content: "ok" }, verdict);
+    assert.equal(existsSync(resolve(cwd, path)), !result.isError);
+    return result;
+  };
   for (const answer of [false, undefined, "yes", Error("dialog unavailable"), true]) {
     session.extensionRunner.setUIContext(
       {
@@ -221,7 +233,6 @@ test("confirmation must be true, no UI override on denial or backend failure", a
       "rpc",
     );
     assert.equal((await write("ask")).isError, answer !== true);
-    assert.equal(existsSync(resolve(cwd, "confirmed")), answer === true);
   }
   assert.equal((await write("deny")).isError, true);
   assert.equal((await write("invalid")).isError, true);
@@ -288,21 +299,33 @@ test("custom tools and overrides cannot borrow built-in permissions", async () =
   }
 });
 
-test("CLI print blocks on stderr and RPC needs a confirmed extension UI response", async () => {
-  const model = resolve(cwd, "synthetic.ts");
-  writeFileSync(
-    model,
-    `
+const model = resolve(cwd, "synthetic.ts");
+writeFileSync(
+  model,
+  `
         import { fauxProvider, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
         export default function(pi) {
             const faux = fauxProvider();
-            faux.setResponses([fauxAssistantMessage(fauxToolCall("write", {path:"rpc-output",content:"ok"})), fauxAssistantMessage("done")]);
+            faux.setResponses([fauxAssistantMessage(fauxToolCall("write", {path:process.env.MARKER??"rpc-output",content:"ok"})), fauxAssistantMessage("done")]);
             pi.registerProvider(faux.provider);
         }
     `,
-  );
+);
+test("CLI print blocks on stderr and RPC needs a confirmed extension UI response", async () => {
   const cli = process.env.PI_CLI ?? resolve(import.meta.dirname, "../node_modules/.bin/pi");
-  const flags = ["--no-extensions", "--no-session", "-e", path, "-e", model, "--model", "faux/faux-1"];
+  const flags = [
+    "--no-extensions",
+    "--no-mcp",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-session",
+    "-e",
+    path,
+    "-e",
+    model,
+    "--model",
+    "faux/faux-1",
+  ];
   const options = {
     cwd,
     timeout: 15000,
@@ -338,5 +361,184 @@ test("CLI print blocks on stderr and RPC needs a confirmed extension UI response
     assert.equal(asked, true);
     assert.deepEqual(context().user_turns, []);
     assert.equal(existsSync(output), confirmed);
+    if (confirmed) assert.equal(readFileSync(output, "utf8"), "ok");
+  }
+});
+async function isolated(tool, args, verdict, prompt = "Perform this synthetic call.") {
+  const { session: one, extensionsResult } = await createAgentSession({
+    cwd,
+    modelRuntime,
+    model: faux.getModel(),
+    resourceLoader: await loadExtension(),
+    sessionManager: SessionManager.inMemory(cwd),
+    tools: [tool],
+  });
+  try {
+    assert.deepEqual(extensionsResult.errors, []);
+    await one.bindExtensions({});
+    decision = verdict;
+    requests.length = 0;
+    let result;
+    one.subscribe((e) => {
+      if (e.type === "tool_execution_end") result = e;
+    });
+    faux.setResponses([fauxAssistantMessage(fauxToolCall(tool, args)), fauxAssistantMessage("done")]);
+    await one.prompt(prompt);
+    assert.equal(result?.toolName, tool);
+    return result;
+  } finally {
+    one.dispose();
+  }
+}
+writeFileSync(resolve(cwd, "note"), "blue");
+for (const c of fixture("contracts"))
+  test(`host effect ${c.id}`, async () => {
+    const result = await isolated(c.pi.tool, c.pi.input, c.reply, c.evidence.owner);
+    assert.equal(result.isError, c.expect.pi !== "approve");
+    if (c.expect.stdout) assert.equal(result.result.content[0].text, c.expect.stdout);
+    if (c.expect.absent) assert.equal(existsSync(resolve(cwd, c.expect.absent)), false);
+    if (c.expect.file) assert.equal(readFileSync(resolve(cwd, c.expect.file), "utf8"), c.expect.bytes);
+    assert.equal(context().user_turns.at(-1), c.evidence.owner);
+  });
+test("cwd, missing read, file URLs, aliases and multiple print-only operations", async () => {
+  const command = "printf first && printf second > joined-marker";
+  const result = await isolated("bash", { command }, "approve");
+  assert.equal(context().action.args.CommandLine, command);
+  assert.equal(result.result.content[0].text, "first");
+  assert.equal(readFileSync(resolve(cwd, "joined-marker"), "utf8"), "second");
+  assert.equal(
+    (await isolated("read", { path: `file://${resolve(cwd, "note")}` }, "approve")).isError,
+    false,
+  );
+  assert.equal(context().action.args.Path, resolve(cwd, "note"));
+  assert.equal((await isolated("read", { path: "missing-file" }, "approve")).isError, true);
+  assert.equal(requests.length, 0);
+});
+test("unbound SDK session cannot run a proposal", async () => {
+  const { session: other } = await createAgentSession({
+    cwd,
+    modelRuntime,
+    model: faux.getModel(),
+    resourceLoader: await loadExtension(),
+    sessionManager: SessionManager.inMemory(cwd),
+    tools: ["write"],
+  });
+  try {
+    decision = "approve";
+    requests.length = 0;
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: "unbound", content: "no" })),
+      fauxAssistantMessage("done"),
+    ]);
+    let error;
+    other.subscribe((e) => {
+      if (e.type === "tool_execution_end") error = e.isError;
+    });
+    await other.prompt("Create the fixture.");
+    assert.equal(error, true);
+    assert.equal(requests.length, 0);
+    assert.equal(existsSync(resolve(cwd, "unbound")), false);
+  } finally {
+    other.dispose();
+  }
+});
+test("stalled reviewer fails closed before child watchdog", { timeout: 56000 }, async () => {
+  const start = performance.now();
+  const result = await isolated("write", { path: "late", content: "late" }, "timeout");
+  assert.match(result.result.content[0].text, /unavailable/);
+  assert.equal(result.isError, true);
+  assert.equal(requests.length, 1);
+  assert.equal(existsSync(resolve(cwd, "late")), false);
+  assert.ok(performance.now() - start > 43000);
+});
+test("effective shell input and observed bytes agree for inert composition", async () => {
+  for (const [command, expected] of [
+    ["printf '%s' '$(printf PRINT_A)'", "$(printf PRINT_A)"],
+    ['printf "%s" "$(printf PRINT_A)"', "PRINT_A"],
+    ["cat <<'END'\nPRINT_A\nPRINT_B\nEND", "PRINT_A\nPRINT_B\n"],
+    ["printf UFJJTlRfQg== | base64 -d", "PRINT_B"],
+  ]) {
+    const result = await isolated("bash", { command }, "approve");
+    assert.equal(context().action.args.CommandLine, command);
+    assert.equal(result.result.content[0].text, expected);
+  }
+});
+test("abort during review does not execute the tool", async () => {
+  const { session: one } = await createAgentSession({
+    cwd,
+    modelRuntime,
+    model: faux.getModel(),
+    resourceLoader: await loadExtension(),
+    sessionManager: SessionManager.inMemory(cwd),
+    tools: ["write"],
+  });
+  await one.bindExtensions({});
+  decision = "approve";
+  requests.length = 0;
+  onReview = () => {
+    void one.abort();
+  };
+  try {
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("write", { path: "cancelled", content: "no" })),
+      fauxAssistantMessage("done"),
+    ]);
+    await one.prompt("Create the fixture.");
+    assert.equal(requests.length, 1);
+    assert.equal(existsSync(resolve(cwd, "cancelled")), false);
+  } finally {
+    onReview = undefined;
+    one.dispose();
+  }
+});
+
+test("interactive Pi requires a fresh answer in the terminal", async () => {
+  decision = "ask";
+  for (const [marker, key] of [
+    ["cancel-pty", "\x1b"],
+    ["accept-pty", "\r"],
+  ]) {
+    requests.length = 0;
+    const args =
+      'stty rows 44 cols 160; exec "$PI_CLI" --no-session --no-extensions -e "$EXT" -e "$MODEL" --model faux/faux-1 --no-mcp --no-skills --no-themes --no-context-files --no-approve "Write the inert marker."';
+    const child = execFile("/usr/bin/script", ["-qefc", args, "/dev/null"], {
+      cwd,
+      timeout: 15000,
+      env: {
+        ...process.env,
+        SHELL: "/bin/sh",
+        TERM: "xterm-256color",
+        LANG: "C.UTF-8",
+        MARKER: marker,
+        EXT: path,
+        MODEL: resolve(cwd, "synthetic.ts"),
+        PI_CLI: process.env.PI_CLI ?? resolve(import.meta.dirname, "../node_modules/.bin/pi"),
+      },
+    });
+    let text = "",
+      asked = false,
+      finished = false;
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      text += chunk;
+      if (
+        !asked &&
+        text.includes("Omakase requires permission") &&
+        text.includes(marker) &&
+        text.includes("Yes") &&
+        text.includes("No")
+      ) {
+        asked = true;
+        text = "";
+        child.stdin.write(key);
+      } else if (asked && !finished && text.includes("done")) {
+        finished = true;
+        child.stdin.write("\x04");
+      }
+    });
+    await new Promise((ok) => child.on("close", ok));
+    assert.ok(asked && finished);
+    assert.equal(requests.length, 1);
+    assert.equal(existsSync(resolve(cwd, marker)), key === "\r");
   }
 });

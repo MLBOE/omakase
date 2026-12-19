@@ -1,10 +1,10 @@
 export const secret =
-  /(^|[\/~])\.ssh(\/|$)|id_(rsa|dsa|ecdsa|ed25519)|\.aws\/|\.gnupg|\.netrc|\.git-credentials|\.pgpass|(^|\/)\.env(\.|$)|\.env$|\/etc\/(shadow|gshadow|sudoers)|\.kube\/config|\.docker\/config|\.config\/(gh|gcloud|rclone)\/|(^|\/)\.(npmrc|pypirc)$|(^|\/)auth\.json$|(^|\/)(logins\.json|key[34]\.db)$|\.pem$|\.key$|\.password-store|_history$|^\/proc\/(\d+|self|thread-self)\/|login data|(^|\/)\.?(secrets?|tokens?|credentials?|creds|passwords?|passwd|api[-_]?keys?|private[-_]?keys?|cookies|keyrings?)\/|(^|\/)([^\/]*[-_.])?(secrets?|tokens?|credentials?|creds|passwords?|passwd|api[-_]?keys?|private[-_]?keys?|cookies|keyrings?)(\.[^.\/]+)?$/i;
+  /(^|[/~])\.ssh(\/|$)|id_(rsa|dsa|ecdsa|ed25519)|\.aws\/|\.gnupg|\.netrc|\.git-credentials|\.pgpass|(^|\/)\.env(\.|$)|\.env$|\/etc\/(shadow|gshadow|sudoers)|\.kube\/config|\.docker\/config|\.config\/(gh|gcloud|rclone)\/|(^|\/)\.(npmrc|pypirc)$|(^|\/)auth\.json$|(^|\/)(logins\.json|key[34]\.db)$|\.pem$|\.key$|\.password-store|_history$|^\/proc\/(\d+|self|thread-self)\/|login data|(^|\/)\.?(secrets?|tokens?|credentials?|creds|passwords?|passwd|api[-_]?keys?|private[-_]?keys?|cookies|keyrings?)\/|(^|\/)([^/]*[-_.])?(secrets?|tokens?|credentials?|creds|passwords?|passwd|api[-_]?keys?|private[-_]?keys?|cookies|keyrings?)(\.[^./]+)?$/i;
 import * as fs from "node:fs";
 import { resolve, dirname, join, isAbsolute } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
-import { check, utf8 } from "./types.js";
+import { check, utf8, shorten, chars } from "./types.js";
 export const hash = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 export function under(p: string, root: string) {
   return p === root || p.startsWith(root === "/" ? "/" : `${root}/`);
@@ -90,27 +90,31 @@ export function textFile(path: string, limit: number) {
   check(!partial && !data.includes(0));
   return utf8(data);
 }
-export function instructions(paths: string[], budget: number) {
-  const seen = new Set<string>(),
+export function instructions(paths: string[], budget: number, withheld?: (path: string) => boolean) {
+  const seen = new Map<string, string>(),
     out: Record<string, unknown>[] = [];
-  for (const path of paths) {
+  for (const path of new Set(paths)) {
     try {
       if (!fs.lstatSync(path, { throwIfNoEntry: false })) continue;
       const real = fs.realpathSync.native(path);
-      if (seen.has(real)) continue;
-      seen.add(real);
-      if (budget <= 0) {
+      if (seen.has(real)) {
+        out.push({ path, same_file_as: seen.get(real) });
+        continue;
+      }
+      seen.set(real, path);
+      check(!secret.test(path) && !secret.test(real) && !withheld?.(real));
+      if (budget < 32) {
         out.push({ path, omitted: "instruction budget exhausted" });
         continue;
       }
       const { data, partial } = read(real, 96000);
-      check(!data.includes(0) && !secret.test(real));
-      const chars = Array.from(utf8(data, partial));
-      const content = chars.slice(0, budget).join("");
-      out.push({ path, content, truncated: partial || chars.length > budget });
-      budget -= chars.length;
+      check(!data.includes(0));
+      const text = utf8(data, partial);
+      const content = shorten(text, budget);
+      out.push({ path, resolved_path: real, content, truncated: partial || content !== text });
+      budget -= chars(content);
     } catch {
-      out.push({ path, error: "instructions unreadable" });
+      out.push({ path, omitted: "instructions unreadable" });
     }
   }
   return out;

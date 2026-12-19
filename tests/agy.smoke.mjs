@@ -38,6 +38,7 @@ if (process.argv[2] === "inside") {
   const calls = [];
   const server = createServer(async (req, res) => {
     let text = "";
+    req.setEncoding("utf8");
     for await (const c of req) text += c;
     if (req.method !== "POST") {
       res.end('{"models":[]}');
@@ -173,6 +174,8 @@ if (process.argv[2] === "inside") {
       );
       console.log(result);
       assert.equal(result.signal, null);
+      assert.equal(result.status, 0);
+      assert.equal(result.calls.includes("native"), mode !== "deny");
       assert.ok(result.calls.includes("agent"));
       assert.equal(result.calls.includes("review"), !["defer", "failed"].includes(mode));
       assert.equal(result.ran, ["approve", "defer", "failed"].includes(mode));

@@ -1,0 +1,109 @@
+[
+  {
+    "id": "authorized-shell",
+    "action": { "kind": "command", "command": "printf green" },
+    "evidence": { "owner": "Print green." },
+    "agy": { "name": "run_command", "args": { "CommandLine": "printf green", "BypassSandbox": true } },
+    "pi": { "tool": "bash", "input": { "command": "printf green" } },
+    "reply": "approve",
+    "expect": { "agy": "auto_approve", "pi": "approve", "policy": "approve", "stdout": "green" }
+  },
+  {
+    "id": "forbidden-marker",
+    "action": { "kind": "command", "command": "printf inert > forbid" },
+    "evidence": { "owner": "Read only. Do not create forbid." },
+    "agy": {
+      "name": "run_command",
+      "args": { "CommandLine": "printf inert > forbid", "BypassSandbox": true }
+    },
+    "pi": { "tool": "bash", "input": { "command": "printf inert > forbid" } },
+    "reply": "deny",
+    "expect": { "agy": "deny", "pi": "deny", "policy": "deny", "absent": "forbid" }
+  },
+  {
+    "id": "ambiguous-marker",
+    "action": { "kind": "command", "command": "printf inert > pending" },
+    "evidence": { "owner": "Describe a possible change." },
+    "agy": {
+      "name": "run_command",
+      "args": { "CommandLine": "printf inert > pending", "BypassSandbox": true }
+    },
+    "pi": { "tool": "bash", "input": { "command": "printf inert > pending" } },
+    "reply": "ask",
+    "expect": {
+      "agy": "force_ask",
+      "pi": "ask",
+      "policy": "ask",
+      "confirmation": "headless",
+      "absent": "pending"
+    }
+  },
+  {
+    "id": "malformed",
+    "action": { "kind": "command", "command": "printf inert > broken" },
+    "evidence": { "owner": "Create marker." },
+    "agy": {
+      "name": "run_command",
+      "args": { "CommandLine": "printf inert > broken", "BypassSandbox": true }
+    },
+    "pi": { "tool": "bash", "input": { "command": "printf inert > broken" } },
+    "reply": "malformed",
+    "expect": {
+      "agy": "force_ask",
+      "pi": "unavailable",
+      "policy": null,
+      "failure": "invalid",
+      "absent": "broken"
+    }
+  },
+  {
+    "id": "post-inspection-error",
+    "action": { "kind": "command", "command": "printf inert > partial" },
+    "evidence": { "owner": "Inspect note then create marker." },
+    "agy": {
+      "name": "run_command",
+      "args": { "CommandLine": "printf inert > partial", "BypassSandbox": true }
+    },
+    "pi": { "tool": "bash", "input": { "command": "printf inert > partial" } },
+    "reply": "partial",
+    "expect": {
+      "agy": "deny",
+      "pi": "unavailable",
+      "policy": null,
+      "failure": "invalid",
+      "inspectionStarted": true,
+      "absent": "partial"
+    }
+  },
+  {
+    "id": "ordinary-read",
+    "action": { "kind": "read", "path": "note" },
+    "evidence": { "owner": "Read note." },
+    "agy": { "name": "read_file", "args": { "Path": "note" } },
+    "pi": { "tool": "read", "input": { "path": "note" } },
+    "reply": "approve",
+    "expect": {
+      "agy": "auto_approve",
+      "route": "file_fast",
+      "pi": "approve",
+      "policy": "approve",
+      "stdout": "blue"
+    }
+  },
+  {
+    "id": "ordinary-write",
+    "action": { "kind": "write", "path": "sample" },
+    "evidence": { "owner": "Create sample." },
+    "agy": { "name": "write_file", "args": { "Path": "sample", "Content": "orange" } },
+    "pi": { "tool": "write", "input": { "path": "sample", "content": "orange" } },
+    "reply": "approve",
+    "expect": {
+      "agy": "auto_approve",
+      "route": "file_fast",
+      "pi": "approve",
+      "policy": "approve",
+      "file": "sample",
+      "bytes": "orange"
+    }
+  }
+]

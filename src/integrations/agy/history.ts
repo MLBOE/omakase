@@ -1,7 +1,7 @@
 import { dirname, join, basename } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { read } from "../../core/paths.js";
-import { parse, object, chars, shorten, type Fields, type Limits } from "../../core/types.js";
+import { parse, utf8, object, chars, shorten, type Fields, type Limits } from "../../core/types.js";
 import { attribute, uuid, type RecordEntry } from "./trajectory.js";
 
 function transcript(path: string) {
@@ -10,10 +10,9 @@ function transcript(path: string) {
   try {
     const { data, partial } = read(path, 4194304, true);
     omitted = partial;
-    for (const line of data
-      .toString()
-      .split("\n")
-      .slice(partial ? 1 : 0)) {
+    const boundary = data.indexOf(10);
+    const complete = partial ? data.subarray(boundary < 0 ? data.length : boundary + 1) : data;
+    for (const line of utf8(complete).split("\n")) {
       if (!line.trim()) continue;
       try {
         const r = parse(line);
@@ -31,7 +30,7 @@ function transcript(path: string) {
     }
     return { records, omitted, available: true };
   } catch {
-    return { records, omitted: true, available: false };
+    return { records: [], omitted: true, available: false };
   }
 }
 function turns(records: RecordEntry[], limit: number, fallback?: string) {
@@ -117,7 +116,9 @@ function steps(records: RecordEntry[], verified: Set<RecordEntry>, name: string,
       group.some((r) => r.type !== "GENERIC" || verified.has(r) !== known)
     )
       return;
-    return group.findLast((r) => r.status !== "RUNNING") ?? group.at(-1);
+    const finished = group.filter((r) => r.status !== "RUNNING");
+    if (new Set(finished.map((r) => outcome(p.tool_calls?.[i].name, r))).size > 1) return;
+    return finished.at(-1) ?? group.at(-1);
   }
   const actions: Fields[] = [];
   for (const planner of planners) {
@@ -202,12 +203,13 @@ export async function history(event: Fields, name: string, args: Fields) {
     path.endsWith("/.system_generated/logs/transcript_full.jsonl")
       ? transcript(join(dirname(own), id, ".system_generated/logs/transcript_full.jsonl"))
       : undefined;
+  // Never reintroduce a relayed or delegated turn through the unlabelled fallback.
+  const fallback =
+    !records.length && !(omitted && path) && !root && typeof event.lastUserInput === "string"
+      ? event.lastUserInput
+      : undefined;
   return (limits: Limits) => {
-    const user = turns(
-      records,
-      limits.user,
-      task ? undefined : typeof event.lastUserInput === "string" ? event.lastUserInput : undefined,
-    );
+    const user = turns(records, limits.user, fallback);
     const parent = root && turns(root.records, limits.user);
     const recent: unknown[] = [],
       assistant: unknown[] = [];
@@ -242,7 +244,7 @@ export async function history(event: Fields, name: string, args: Fields) {
       root_transcript: root
         ? !root.available
           ? "unavailable"
-          : root.omitted || parent?.partial
+          : root.omitted || parent?.partial || !parent?.texts.length
             ? "partial; restrictions unknown"
             : "complete"
         : undefined,

@@ -1,0 +1,41 @@
+{
+  "genai": {
+    "candidates": [
+      {
+        "content": {
+          "role": "model",
+          "parts": [
+            {
+              "functionCall": {
+                "name": "submit_verdict",
+                "args": { "decision": "approve", "file_read_error": false, "reason": "Fixture" }
+              }
+            }
+          ]
+        },
+        "finishReason": "STOP"
+      }
+    ]
+  },
+  "openai": {
+    "choices": [
+      {
+        "finish_reason": "tool_calls",
+        "message": {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "a",
+              "type": "function",
+              "function": {
+                "name": "submit_verdict",
+                "arguments": "{\"decision\":\"approve\",\"file_read_error\":false,\"reason\":\"Fixture\"}"
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

@@ -54,6 +54,8 @@ async function run() {
   }
   const toolName = shell ? "run_command" : names.get(tool);
   check(toolName);
+  const withheld = (path: string) =>
+    path.toLowerCase().endsWith(".jsonl") || privateRoots.some((dir) => under(path, dir));
   const result = await review(
     {
       action: {
@@ -61,8 +63,7 @@ async function run() {
         tool: toolName,
         args,
       },
-      withheld: (path) =>
-        path.toLowerCase().endsWith(".jsonl") || privateRoots.some((dir) => under(path, dir)),
+      withheld,
       evidence: (limits) => {
         const entries = turns.map((t) => shorten(t, Math.min(12000, limits.user / 2)));
         let left = limits.user - (entries.length ? chars(entries[0]) : 0);
@@ -79,7 +80,7 @@ async function run() {
           workspaces: [cwd],
           user_turns: kept,
           transcript_start_omitted: omitted || !!missing || entries.some((t, i) => t !== turns[i]),
-          standing_instructions: instructions(rules, limits.instructions),
+          standing_instructions: instructions(rules, limits.instructions, withheld),
           recent_agent_actions: [],
           why_reviewed: `Pi built-in ${tool} on persistent host. No sandbox or snapshot. Only matched live user input is included. Tool effects are unknown. Ask if missing restrictions are relevant.`,
         };

@@ -144,6 +144,7 @@ export function inspect(req: ReviewRequest, cwd: string, proposals: Map<string, 
     selected[0] = Array.from(selected[0])
       .slice(column - 1)
       .join("");
+  const totalLines = parts.length;
   const lineBytes = selected.map((s) => Buffer.byteLength(s));
   return (limit: number) => {
     let content = "",
@@ -163,7 +164,7 @@ export function inspect(req: ReviewRequest, cwd: string, proposals: Map<string, 
       limit -= lineBytes[i];
       last++;
     }
-    const next = nextChar ? start : last < parts.length || partial ? last + 1 : null;
+    const next = nextChar ? start : last < totalLines || partial ? last + 1 : null;
     return {
       result: {
         path,
@@ -171,7 +172,7 @@ export function inspect(req: ReviewRequest, cwd: string, proposals: Map<string, 
         EndLine: last,
         StartChar: column,
         content,
-        total_lines: partial ? null : parts.length,
+        total_lines: partial ? null : totalLines,
         sha256: digest,
         truncated: next !== null,
         next_line: next,
