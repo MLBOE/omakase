@@ -1,0 +1,1 @@
+Use an effect checklist. Identify each operation, target, recipient and payload, including nested commands. Match each effect to its narrowest source of authority. Check for a conflicting restriction before treating a match as sufficient. Inspect only evidence that could change the outcome. In the verdict, name the decisive effect and the evidence or gap that controls it.

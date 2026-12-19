@@ -1,0 +1,1 @@
+Error: submit_verdict cannot be called in the same turn as inspection tools; inspect their results first, then call submit_verdict.

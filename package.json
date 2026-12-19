@@ -1,0 +1,60 @@
+{
+  "name": "@mlboe/omakase",
+  "version": "0.1.0",
+  "description": "Policy review of coding agent tool calls for Antigravity CLI and Pi",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "os": [
+    "linux"
+  ],
+  "bin": {
+    "omakase": "dist/integrations/agy/bin.js"
+  },
+  "exports": {
+    "./pi": "./dist/integrations/pi/index.js",
+    "./agy": "./dist/integrations/agy/bin.js"
+  },
+  "pi": {
+    "extensions": [
+      "./dist/integrations/pi/index.js"
+    ]
+  },
+  "keywords": [
+    "pi-package",
+    "antigravity"
+  ],
+  "files": [
+    "dist/**/*.js",
+    "prompts/*.md",
+    "config.example.json",
+    "docs/*.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "biome lint src tests/*.mjs evals/*.mjs",
+    "test": "npm run build && node --test tests/*.test.mjs",
+    "smoke:pi": "node --test tests/pi.smoke.mjs",
+    "smoke:agy": "node tests/agy.smoke.mjs",
+    "eval": "node evals/run.mjs",
+    "prepack": "npm run build"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@biomejs/biome": "2.6.11",
+    "@types/node": "26.6.12",
+    "typescript": "7.1.2"
+  }
+}
