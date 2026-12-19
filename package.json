@@ -40,7 +40,9 @@
     "smoke:pi": "node --test tests/pi.smoke.mjs",
     "smoke:agy": "node tests/agy.smoke.mjs",
     "eval": "node evals/run.mjs",
-    "prepack": "npm run build"
+    "prepack": "npm run build && npm run hygiene",
+    "test:deadline": "node --test tests/agy.deadline.mjs",
+    "hygiene": "node tests/hygiene.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "1.10.0"

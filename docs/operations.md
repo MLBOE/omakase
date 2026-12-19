@@ -1,0 +1,11 @@
+# Future cutover and rollback
+
+Use this procedure only during an authorized change window. Building or installing a tarball into a disposable prefix does not register a hook.
+
+1. Record the exact source revision, tarball SHA-256, Node path and versions of both hosts. Save a private backup of the existing registration, current release target, Pi loading arguments and any configuration being replaced. Keep the complete previous installation intact.
+2. Install the verified tarball into a new, versioned prefix outside untrusted workspaces. Use an absolute Node executable with Linux procfs available. Keep the compiled files, package metadata and prompts together. An old single-file command cannot start this release.
+3. Verify the package in disposable directories with isolated HOME, XDG paths, logs, tools and loopback providers as described in [development](development.md). Confirm the actual reviewed bytes, headless denial, native deferral, confirmation and technical-stop behavior. Check configuration resolution under the intended service environment without sending a request. A config check alone does not verify a working reviewer.
+4. Stop new host work before switching. Preserve unrelated hook entries. Update the existing agy registration once, using the absolute command and explicit 60-second timeout in the [quickstart](../README.md). If using a release symlink, prepare a sibling symlink and atomically rename it over the old link on the same filesystem. Confirm the registered command exists in the selected tree. Avoid duplicate hooks or extensions.
+5. Restart the affected clients and check agy's hook listing and Pi's loaded extension path. Verify the new registration and package identity before resuming work. Check for startup errors, unexplained missing reviews and repeated technical failures. Agy may proceed under its own policy if the hook fails.
+
+To roll back, pause clients, restore the previous target and its matching command, configuration and Pi loading arguments together, then restart and verify the original paths and registration. If the old layout used a different entry point, switching the symlink alone is insufficient. Keep state and evidence private. Do not delete logs or prior releases as part of the switch.
