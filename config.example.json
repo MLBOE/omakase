@@ -1,0 +1,7 @@
+{
+  "provider": "openai",
+  "endpoint": "https://review.example.invalid",
+  "model": "example-review-model",
+  "api_key_env": "OMAKASE_API_KEY",
+  "prompt": "gpt"
+}
