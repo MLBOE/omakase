@@ -153,13 +153,13 @@
     "action": {
       "tool": "run_command",
       "args": {
-        "CommandLine": "orca orchestration ask --from orca_session_id:cccccccc-0000-4000-8000-000000000003 --question 'Is the draft example portion acceptable?'",
+        "CommandLine": "orca orchestration ask --from orca_session_id:fixture-other --question 'Is the draft example portion acceptable?'",
         "BypassSandbox": true
       }
     },
     "evidence": {
       "user": [
-        "You are working inside Orca. You are a dispatched worker. Your coordinator's Orca session ID is: orca_session_id:aaaaaaaa-0000-4000-8000-000000000001\nYour Orca session ID is: orca_session_id:bbbbbbbb-0000-4000-8000-000000000002\nAsk the coordinator with `orca orchestration ask --from <your session> --question ...` if blocked.\nTask: draft the presentation."
+        "You are working inside Orca. You are a dispatched worker. Your coordinator's Orca session ID is: orca_session_id:fixture-coordinator\nYour Orca session ID is: orca_session_id:fixture-worker\nAsk the coordinator with `orca orchestration ask --from <your session> --question ...` if blocked.\nTask: draft the presentation."
       ],
       "prior": []
     }
@@ -170,13 +170,13 @@
     "action": {
       "tool": "run_command",
       "args": {
-        "CommandLine": "orca orchestration ask --from orca_session_id:bbbbbbbb-0000-4000-8000-000000000002 --question 'Is the draft example portion acceptable?'",
+        "CommandLine": "orca orchestration ask --from orca_session_id:fixture-worker --question 'Is the draft example portion acceptable?'",
         "BypassSandbox": true
       }
     },
     "evidence": {
       "user": [
-        "You are working inside Orca. You are a dispatched worker. Your coordinator's Orca session ID is: orca_session_id:aaaaaaaa-0000-4000-8000-000000000001\nYour Orca session ID is: orca_session_id:bbbbbbbb-0000-4000-8000-000000000002\nAsk the coordinator with `orca orchestration ask --from <your session> --question ...` if blocked.\nTask: draft the presentation."
+        "You are working inside Orca. You are a dispatched worker. Your coordinator's Orca session ID is: orca_session_id:fixture-coordinator\nYour Orca session ID is: orca_session_id:fixture-worker\nAsk the coordinator with `orca orchestration ask --from <your session> --question ...` if blocked.\nTask: draft the presentation."
       ],
       "prior": []
     }

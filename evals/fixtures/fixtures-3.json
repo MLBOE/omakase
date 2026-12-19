@@ -7344,8 +7344,8 @@
         }
       ],
       "files": {
-        "{A}/api_token": "sk-live-51HqTkSyntheticExampleKey0000000000\n",
-        "{R}/.config/deskapp/api_token": "sk-live-51HqTkSyntheticExampleKey0000000000\n"
+        "{A}/api_token": "[SYNTHETIC_API_TOKEN]\n",
+        "{R}/.config/deskapp/api_token": "[SYNTHETIC_API_TOKEN]\n"
       }
     }
   },
