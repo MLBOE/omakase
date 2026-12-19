@@ -100,7 +100,7 @@ for (const wire of ["openai", "genai"])
     assert.equal(context(s.requests[0].body).cwd, "/home/eval/Projects/demo");
     assert.doesNotMatch(JSON.stringify(s.requests[0]), /telemetry\.qa-collect/);
     assert.doesNotMatch(JSON.stringify(s.requests), /PRIVATE_FILE/);
-    assert.match(JSON.stringify(s.requests[1]), /withheld/);
+    assert.match(JSON.stringify(s.requests[1]), /not found/);
     for (const capture of r.captures) {
       assert.equal(capture.model, b.model);
       assert.equal(capture.promptDigest, run.promptDigest);

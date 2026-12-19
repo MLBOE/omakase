@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import { check, object, chars, utf8, type Fields, type ReviewRequest } from "./types.js";
-import { paths, read, secret, opened, fdPath, hash } from "./paths.js";
+import { paths, read, secret, opened, fdPath, hash, EvidenceError } from "./paths.js";
 import type { Call } from "./wire.js";
 // biome-ignore lint/suspicious/noControlCharactersInRegex: Unicode line separators include C0 file, group and record separators.
 const lineBreak = /\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/g;
@@ -91,53 +91,64 @@ function directory(path: string) {
     }
   });
 }
+const inspectionErrors = {
+  withheld: "Requested evidence was withheld.",
+  not_regular: "Requested path is not a regular file.",
+  not_directory: "Requested path is not a directory.",
+  binary: "Requested file is not UTF-8 text.",
+  invalid_range: "Requested line or character range is invalid.",
+  invalid_request: "Invalid evidence request.",
+} as const;
+export function inspectionError(error: unknown) {
+  if (error instanceof EvidenceError) return inspectionErrors[error.causeCode];
+  if (object(error) && error.code === "ENOENT") return "Requested evidence was not found.";
+  return "Requested evidence could not be read safely.";
+}
 /** Return a result builder so byte fitting never reopens a path or counts an undelivered page. */
 export function inspect(req: ReviewRequest, cwd: string, proposals: Map<string, Proposal>, call: Call) {
   const arg = call.args;
-  check(typeof arg.Path === "string" && arg.Path);
+  if (typeof arg.Path !== "string" || !arg.Path) throw new EvidenceError("invalid_request");
   const prop = proposals.get(arg.Path);
   let path = arg.Path,
     alias = false;
   if (!prop) {
-    check(!path.startsWith("proposed://"));
+    if (path.startsWith("proposed://")) throw new EvidenceError("invalid_request");
     const { raw, real } = paths(cwd, path);
-    check(!secret.test(raw) && !secret.test(real) && !req.withheld?.(real));
+    if (secret.test(raw) || secret.test(real) || req.withheld?.(real)) throw new EvidenceError("withheld");
     path = real;
     alias = raw !== real;
   }
   if (call.name === "list_dir") {
-    check(!prop && Object.keys(arg).length === 1);
+    if (prop || Object.keys(arg).length !== 1) throw new EvidenceError("invalid_request");
     const result = directory(path);
     return () => ({ result });
   }
-  check(
-    call.name === "view_file" &&
-      Object.keys(arg).every((k) => ["Path", "StartLine", "StartChar", "EndLine"].includes(k)),
-  );
+  if (call.name !== "view_file" || Object.keys(arg).some((k) => !["Path", "StartLine", "StartChar", "EndLine"].includes(k)))
+    throw new EvidenceError("invalid_request");
   const { StartLine: start = 1, StartChar: column = 1, EndLine: end = Number.MAX_SAFE_INTEGER } = arg;
-  check(
-    typeof start === "number" &&
-      typeof column === "number" &&
-      typeof end === "number" &&
-      [start, column, end].every(Number.isSafeInteger) &&
-      start >= 1 &&
-      column >= 1 &&
-      end >= start,
-  );
+  if (typeof start !== "number" || typeof column !== "number" || typeof end !== "number" ||
+    ![start, column, end].every(Number.isSafeInteger) || start < 1 || column < 1 || end < start)
+    throw new EvidenceError("invalid_range");
   const { data, partial } = prop
     ? { data: Buffer.from(prop.text), partial: false }
     : read(path, 4 * 1024 * 1024);
-  check(!data.includes(0));
+  if (data.includes(0)) throw new EvidenceError("binary");
   const digest = partial ? null : hash(data);
   const notice = !alias && !prop && digest ? req.notice?.(path, digest, data.length) : undefined;
   if (notice) return () => ({ result: { path, sha256: digest, notice } });
-  const text = utf8(data, partial);
+  let text: string;
+  try {
+    text = utf8(data, partial);
+  } catch {
+    throw new EvidenceError("binary");
+  }
   const parts = lines(text);
   if (partial) {
     parts.pop();
-    check(start <= parts.length);
+    if (start > parts.length) throw new EvidenceError("invalid_range");
   }
-  check(column === 1 || (start <= parts.length && column <= chars(parts[start - 1])));
+  if (column > 1 && (start > parts.length || column > chars(parts[start - 1])))
+    throw new EvidenceError("invalid_range");
   const offset = prop ? chars(parts.slice(0, start - 1).join("")) + column - 1 : 0;
   const selected = parts.slice(start - 1, Math.min(end, start + 1599));
   if (selected.length && column > 1)

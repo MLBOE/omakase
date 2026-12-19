@@ -88,7 +88,7 @@ export async function decide(event: unknown, deadline: number): Promise<Result> 
       : decision === "deny"
         ? "Technical stop. Review incomplete. Retry with narrower scope."
         : "Review unavailable. Fresh permission required.";
-  const { attempts, requestBytes, inspectionBytes, inspectionStarted, calls, promptDigest, policyDigest } =
+  const { attempts, requestBytes, inspectionBytes, inspectionStarted, calls, promptDigest, policyDigest, httpStatus, configCode } =
     result;
   const dest = loc.dest;
   const remember =
@@ -114,6 +114,8 @@ export async function decide(event: unknown, deadline: number): Promise<Result> 
       calls,
       promptDigest,
       policyDigest,
+      httpStatus,
+      configCode,
       verdict: result.kind === "verdict" ? result.decision : null,
       failure: result.kind === "failure" ? result.failure : undefined,
       technical_stop: result.kind === "failure" && decision === "deny",

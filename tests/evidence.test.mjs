@@ -28,6 +28,32 @@ function save(path, rows) {
 }
 const limits = { user: 24000, history: 32000, assistant: 16000 };
 for (const wire of ["genai", "openai"]) {
+  test(`${wire} linked transcripts retain valid turns around corrupt and torn records`, async (t) => {
+    const s = await stub(t);
+    const resolved = join(s.root, "moved", "history");
+    const linked = join(s.root, "linked");
+    save(resolved, [user(0, "First instruction")]);
+    fs.symlinkSync(dirname(resolved), linked);
+    fs.appendFileSync(resolved, Buffer.concat([
+      Buffer.from('{"type":"USER_INPUT","content":"FAKE'),
+      Buffer.from([255]),
+      Buffer.from(`"}\n${JSON.stringify(user(2, "Keep writes scoped"))}\n{"type":`),
+    ]));
+    const event = s.event(command, { transcriptPath: join(linked, "history"), lastUserInput: "UNWITNESSED" });
+    await s.launch(event);
+    const value = context(s.requests[0].body);
+    assert.deepEqual(value.user_turns, ["First instruction", "Keep writes scoped"]);
+    assert.equal(value.transcript_start_omitted, false);
+    assert.match(value.transcript_gaps, /restrictions unknown/);
+    assert.doesNotMatch(JSON.stringify(value), /FAKE|UNWITNESSED/);
+
+    save(resolved, [user(0, `First ${"x".repeat(12000)} last`)]);
+    await s.launch(event);
+    const clipped = context(s.requests[1].body);
+    assert.equal(clipped.transcript_start_omitted, false);
+    assert.equal(clipped.transcript_gaps, undefined);
+    assert.match(clipped.user_turns[0], /truncated/);
+  });
   test(`${wire} historical prose is whole, paired to a witnessed reply, with completed siblings only`, async (t) => {
     const s = await stub(t, wire),
       transcriptPath = join(s.root, "history");
@@ -178,6 +204,7 @@ test("untrusted source, gaps, duplicate identities, notifications and tool outpu
   assert.doesNotMatch(JSON.stringify(huge), /option/);
   const cut = await get([user(0, "a".repeat(4194304)), user(1, "latest")]);
   assert.equal(cut.transcript_start_omitted, true);
+  assert.equal(cut.transcript_gaps, undefined);
   assert.deepEqual(cut.user_turns, ["latest"]);
 });
 test("read-only trajectory snapshot includes committed WAL and disambiguates exact calls only", async (t) => {

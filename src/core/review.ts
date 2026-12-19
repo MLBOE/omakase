@@ -1,5 +1,5 @@
 import { setTimeout as pause } from "node:timers/promises";
-import { type Backend, prompts } from "./config.js";
+import { type Backend, ConfigError, prompts } from "./config.js";
 import {
   type Fields,
   type Receipt,
@@ -11,7 +11,7 @@ import {
   bytes,
 } from "./types.js";
 import { encode, payload, send, decode, exchange, response } from "./wire.js";
-import { page, inspect, incomplete } from "./inspection.js";
+import { page, inspect, incomplete, inspectionError } from "./inspection.js";
 const maxRequest = 192 * 1024,
   totalRequests = 512 * 1024,
   maxInspection = 128 * 1024;
@@ -138,6 +138,7 @@ export async function review(
         try {
           const result = await send(b, body, abort);
           status = result.status;
+          r.httpStatus = status;
           if (status >= 200 && status < 300) {
             data = result.data;
             slowest = Math.max(slowest, performance.now() - start);
@@ -220,8 +221,9 @@ export async function review(
         if (call.name === "submit_verdict") return () => ({ result: { error: p.mixed } });
         try {
           return inspect(req, cwd, proposed, call);
-        } catch {
-          return () => ({ result: { error: "Requested evidence unavailable or withheld" } });
+        } catch (cause) {
+          const result = { error: inspectionError(cause) };
+          return () => ({ result });
         }
       });
       const cost = (result: Fields) => (b.wire === "openai" ? bytes(JSON.stringify(result)) : bytes(result));
@@ -253,8 +255,9 @@ export async function review(
         ),
       );
     }
-  } catch {
-    /* Reasons from transports, paths and provider text are private. */
+  } catch (error) {
+    // Record only known configuration codes, never exception text.
+    if (phase === "config" && error instanceof ConfigError) r.configCode = error.setupCode;
   }
   return { ...r, kind: "failure", failure: remaining() <= 0 || abort.aborted ? "deadline" : phase };
 }

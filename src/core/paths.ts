@@ -36,57 +36,79 @@ export function paths(cwd: string, name: string) {
   return { raw: resolve(full), real };
 }
 const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+// Linux O_PATH opens a searchable directory for descriptor-relative traversal.
+const O_PATH = 0x200000;
+export class EvidenceError extends Error {
+  constructor(readonly causeCode: "withheld" | "not_regular" | "not_directory" | "binary" | "invalid_range" | "invalid_request") {
+    super(causeCode);
+  }
+}
+interface FileReadChecks {
+  allowLinks?: boolean;
+  allowAppend?: boolean;
+}
 export function fdPath(fd: number) {
   return `/proc/self/fd/${fd}`;
 }
 /** Linux descriptor-relative traversal. The final object must still identify
  * the canonical path. A renamed component, link or special file fails closed. */
-export function opened<T>(path: string, directory: boolean, fn: (fd: number, info: fs.Stats) => T): T {
+export function opened<T>(
+  path: string,
+  directory: boolean,
+  fn: (fd: number, info: fs.Stats) => T,
+  { allowLinks = false, allowAppend = false }: FileReadChecks = {},
+): T {
   check(isAbsolute(path) && resolve(path) === path);
-  let fd = fs.openSync("/", O_RDONLY | O_DIRECTORY);
+  let fd = fs.openSync("/", O_PATH | O_DIRECTORY);
   try {
     const parts = path.split("/").filter(Boolean);
     for (const [i, part] of parts.entries()) {
-      const dir = directory || i < parts.length - 1;
+      const ancestor = i < parts.length - 1;
+      const dir = directory || ancestor;
       const child = `${fdPath(fd)}/${part}`;
       const before = fs.lstatSync(child);
-      check(dir ? before.isDirectory() : before.isFile() && before.nlink === 1);
-      const next = fs.openSync(child, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | (dir ? O_DIRECTORY : 0));
+      if (dir && !before.isDirectory()) throw new EvidenceError("not_directory");
+      if (!dir && !before.isFile()) throw new EvidenceError("not_regular");
+      if (!dir && !allowLinks && before.nlink !== 1) throw new EvidenceError("withheld");
+      const next = fs.openSync(child, (ancestor ? O_PATH : O_RDONLY) | O_NONBLOCK | O_NOFOLLOW | (dir ? O_DIRECTORY : 0));
       fs.closeSync(fd);
       fd = next;
       const after = fs.fstatSync(fd);
       check(after.ino === before.ino && after.dev === before.dev);
     }
     const st = fs.fstatSync(fd);
-    check(directory ? st.isDirectory() : st.isFile() && st.nlink === 1);
+    if (directory && !st.isDirectory()) throw new EvidenceError("not_directory");
+    if (!directory && !st.isFile()) throw new EvidenceError("not_regular");
+    if (!directory && !allowLinks && st.nlink !== 1) throw new EvidenceError("withheld");
     check(fs.readlinkSync(fdPath(fd)) === path);
     const result = fn(fd, st);
     check(fs.readlinkSync(fdPath(fd)) === path);
     if (!directory) {
       const end = fs.fstatSync(fd);
-      check(end.nlink === 1 && st.size === end.size && st.ctimeMs === end.ctimeMs);
+      if (!allowLinks && end.nlink !== 1) throw new EvidenceError("withheld");
+      check((allowAppend && end.size > st.size) || (st.size === end.size && st.ctimeMs === end.ctimeMs));
     }
     return result;
   } finally {
     fs.closeSync(fd);
   }
 }
-export function read(path: string, limit: number, tail = false) {
+export function read(path: string, limit: number, options: FileReadChecks & { tail?: boolean } = {}) {
   return opened(path, false, (fd, info) => {
-    const offset = tail ? Math.max(0, info.size - limit) : 0;
-    const buf = Buffer.alloc(Math.min(info.size + 1, limit + 1));
+    const offset = options.tail ? Math.max(0, info.size - limit) : 0;
+    const buf = Buffer.alloc(Math.min(info.size - offset, limit));
     let used = 0;
     while (used < buf.length) {
       const n = fs.readSync(fd, buf, used, buf.length - used, offset + used);
       if (!n) break;
       used += n;
     }
-    check(used === Math.min(info.size - offset, limit + 1));
-    return { data: buf.subarray(0, Math.min(used, limit)), partial: info.size > limit };
-  });
+    check(used === buf.length);
+    return { data: buf, partial: info.size > limit };
+  }, options);
 }
-export function textFile(path: string, limit: number) {
-  const { data, partial } = read(path, limit);
+export function textFile(path: string, limit: number, checks?: FileReadChecks) {
+  const { data, partial } = read(path, limit, checks);
   check(!partial && !data.includes(0));
   return utf8(data);
 }

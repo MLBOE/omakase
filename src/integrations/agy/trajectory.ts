@@ -58,7 +58,8 @@ function signature(path: string) {
 /** SQLite may create shared-memory sidecars even in read-only mode. Query a
  * private stable copy including committed WAL pages, never the original. */
 export async function snapshot(path: string, conversation: string) {
-  const sources = [path, `${path}-wal`],
+  const real = fs.realpathSync.native(path);
+  const sources = [real, `${real}-wal`],
     before = sources.map(signature);
   check(before[0] && before.reduce((n, s) => n + Number(s?.[2] ?? 0), 0) <= 64 * 1024 * 1024);
   const dir = fs.mkdtempSync(join(tmpdir(), "omakase-db-"));

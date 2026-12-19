@@ -13,6 +13,8 @@ export interface Evidence {
   why_reviewed: string;
   user_turns: string[];
   transcript_start_omitted: boolean;
+  /** Records unavailable within the returned history, independent of leading truncation. */
+  transcript_gaps?: string;
   standing_instructions: Fields[];
   recent_agent_actions: unknown[];
   preceding_assistant_context?: unknown[];
@@ -40,6 +42,10 @@ export interface Receipt {
   calls: number;
   attempts: number;
   requestBytes: number;
+  /** Latest response status, if an HTTP response arrived. */
+  httpStatus?: number;
+  /** Fixed setup failure code. Contains no user-provided values. */
+  configCode?: import("./config.js").ConfigError["setupCode"];
   inspectionBytes: number;
   policyDigest?: string;
   promptDigest?: string;

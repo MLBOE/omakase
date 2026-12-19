@@ -32,6 +32,20 @@ test("descriptor and pathname must still agree after a rename, link, growth or p
   assert.equal(paths(work, `${join(root, "linked")}/../note`).real, join(work, "note"));
   assert.throws(() => read("/", 64));
 });
+test("a readable regular file can be inspected through a searchable-only ancestor", (t) => {
+  const { work } = sandbox(t);
+  const dir = join(work, "searchable");
+  const file = join(dir, "note");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(file, "visible");
+  fs.chmodSync(dir, 0o100);
+  try {
+    if (process.getuid() !== 0) assert.throws(() => fs.readdirSync(dir), { code: "EACCES" });
+    assert.equal(read(file, 64).data.toString(), "visible");
+  } finally {
+    fs.chmodSync(dir, 0o700);
+  }
+});
 test("ordinary reads and confined writes use distinct roots and protect all aliases", async (t) => {
   const s = await stub(t),
     outside = join(s.root, "work-other");
@@ -95,7 +109,16 @@ test("bounded reads reject special files, direct and linked credentials, binary 
   await s.launch(s.event());
   const data = s.requests[1].body.contents.at(-1).parts;
   assert.equal(data.length, 8);
-  assert.ok(data.every((p) => p.functionResponse.response.error));
+  assert.deepEqual(data.map((p) => p.functionResponse.response.error), [
+    "Requested evidence was withheld.",
+    "Requested evidence was withheld.",
+    "Requested evidence was withheld.",
+    "Requested path is not a regular file.",
+    "Requested file is not UTF-8 text.",
+    "Requested file is not UTF-8 text.",
+    "Requested path is not a regular file.",
+    "Requested evidence was not found.",
+  ]);
   assert.doesNotMatch(JSON.stringify(s.requests), /PRIVATE/);
   assert.ok(s.audit().inspectionBytes > 0);
 });

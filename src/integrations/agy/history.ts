@@ -1,4 +1,5 @@
 import { dirname, join, basename } from "node:path";
+import { realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { read } from "../../core/paths.js";
 import { parse, utf8, object, chars, shorten, type Fields, type Limits } from "../../core/types.js";
@@ -6,15 +7,19 @@ import { attribute, uuid, type RecordEntry } from "./trajectory.js";
 
 function transcript(path: string) {
   const records: RecordEntry[] = [];
-  let omitted = false;
+  let gaps = false;
   try {
-    const { data, partial } = read(path, 4194304, true);
-    omitted = partial;
+    const { data, partial } = read(realpathSync.native(path), 4194304, { tail: true, allowAppend: true });
     const boundary = data.indexOf(10);
-    const complete = partial ? data.subarray(boundary < 0 ? data.length : boundary + 1) : data;
-    for (const line of utf8(complete).split("\n")) {
-      if (!line.trim()) continue;
+    let start = partial ? (boundary < 0 ? data.length : boundary + 1) : 0;
+    while (start < data.length) {
+      const next = data.indexOf(10, start);
+      const end = next < 0 ? data.length : next;
+      const bytes = data.subarray(start, end);
+      start = end + 1;
       try {
+        const line = utf8(bytes);
+        if (!line.trim()) continue;
         const r = parse(line);
         if (
           !object(r) ||
@@ -24,13 +29,13 @@ function transcript(path: string) {
           throw Error();
         records.push(r as RecordEntry);
       } catch {
-        omitted = true;
+        gaps = true;
         records.push({ type: "UNKNOWN" });
       }
     }
-    return { records, omitted, available: true };
+    return { records, startOmitted: partial, gaps, available: true };
   } catch {
-    return { records: [], omitted: true, available: false };
+    return { records: [], startOmitted: true, gaps: false, available: false };
   }
 }
 function turns(records: RecordEntry[], limit: number, fallback?: string) {
@@ -178,12 +183,13 @@ function steps(records: RecordEntry[], verified: Set<RecordEntry>, name: string,
 }
 export async function history(event: Fields, name: string, args: Fields) {
   const path = String(event.transcriptPath ?? ""),
-    { records, omitted } = transcript(path);
+    { records, startOmitted, gaps } = transcript(path);
   const { actions, prose } = steps(records, await attribute(path, records, outcome), name, args);
   const delegated = !records.some((r) => r.type === "USER_INPUT");
   const first = records[0];
   const task =
     delegated &&
+    !startOmitted &&
     first?.type === "SYSTEM_MESSAGE" &&
     (first.step_index ?? 0) === 0 &&
     typeof first.content === "string"
@@ -205,7 +211,7 @@ export async function history(event: Fields, name: string, args: Fields) {
       : undefined;
   // Never reintroduce a relayed or delegated turn through the unlabelled fallback.
   const fallback =
-    !records.length && !(omitted && path) && !root && typeof event.lastUserInput === "string"
+    !records.length && !(startOmitted && path) && !root && typeof event.lastUserInput === "string"
       ? event.lastUserInput
       : undefined;
   return (limits: Limits) => {
@@ -236,7 +242,8 @@ export async function history(event: Fields, name: string, args: Fields) {
     }
     return {
       user_turns: user.texts,
-      transcript_start_omitted: omitted || user.partial,
+      transcript_start_omitted: startOmitted,
+      transcript_gaps: gaps ? "Some transcript records were unreadable or incomplete; restrictions unknown." : undefined,
       recent_agent_actions: recent,
       preceding_assistant_context: assistant.length ? assistant : undefined,
       delegated_task: task,
@@ -244,7 +251,7 @@ export async function history(event: Fields, name: string, args: Fields) {
       root_transcript: root
         ? !root.available
           ? "unavailable"
-          : root.omitted || parent?.partial || !parent?.texts.length
+          : root.startOmitted || root.gaps || parent?.partial || !parent?.texts.length
             ? "partial; restrictions unknown"
             : "complete"
         : undefined,

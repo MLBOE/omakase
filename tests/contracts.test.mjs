@@ -181,6 +181,41 @@ test("invalid config never falls through to a valid legacy backend or leaks", as
   assert.equal(s.requests.length, 0);
   assert.doesNotMatch(fs.readFileSync(s.log, "utf8"), /hidden-value|fallback/);
 });
+test("config diagnostics distinguish known causes without printing config values", async (t) => {
+  const s = await stub(t);
+  for (const [change, code, message] of [
+    [{ model: "sensitive?model" }, "model", /model ID/],
+    [{ prompt: "sensitive-preset" }, "prompt", /Set prompt/],
+    [{ unknown_field: "sensitive-field" }, "config_field", /unknown field/],
+    [{ endpoint: "https://user:sensitive-endpoint@example.invalid" }, "endpoint", /valid endpoint/],
+    [{ api_key_env: "MISSING_SYNTHETIC_KEY" }, "api_key", /key environment variable/],
+  ]) {
+    fs.writeFileSync(s.cfg, JSON.stringify({ ...s.config, ...change }));
+    await assert.rejects(s.launch("", { args: ["--check-config"] }), (error) => {
+      assert.equal(error.code, 1);
+      assert.match(error.stderr, message);
+      assert.doesNotMatch(error.stderr, /sensitive|MISSING_SYNTHETIC_KEY/);
+      return true;
+    });
+    assert.equal(JSON.parse(await s.launch(s.event())).decision, "force_ask");
+    assert.equal(s.audit().configCode, code);
+  }
+  assert.equal(s.requests.length, 0);
+});
+test("packaged prompts can be hard-linked without relaxing config or inspection", async (t) => {
+  const s = await stub(t);
+  const pkg = join(s.root, "package");
+  fs.mkdirSync(pkg);
+  fs.cpSync("dist", join(pkg, "dist"), { recursive: true });
+  fs.cpSync("prompts", join(pkg, "prompts"), { recursive: true });
+  fs.writeFileSync(join(pkg, "package.json"), '{"type":"module"}\n');
+  fs.linkSync(join(pkg, "prompts/policy.md"), join(s.root, "stored-policy"));
+  const script = join(pkg, "dist/integrations/agy/bin.js");
+  assert.match(await s.launch("", { script, args: ["--check-config"] }), /No request sent/);
+  assert.equal(s.requests.length, 0);
+  assert.equal(JSON.parse(await s.launch(s.event(), { script })).decision, "auto_approve");
+  assert.equal(s.requests.length, 1);
+});
 test("outer boundary handles missing runtime, malformed, missing, deep and invalid Unicode input", async (t) => {
   const s = sandbox(t);
   const orphan = join(s.work, "entry.mjs");
@@ -235,6 +270,19 @@ for (const wire of ["genai", "openai"]) {
     assert.equal(s.audit().requestBytes, s.requests[0].size + s.requests[1].size);
     assert.equal(JSON.parse(await s.launch(s.event())).decision, "force_ask");
     assert.equal(s.requests.length, 3);
+  });
+  test(`${wire} HTTP failure is auditable without response or credential text`, async (t) => {
+    const s = await stub(t, wire);
+    s.responses.push((_body, _request, response) => {
+      response.writeHead(401, { "x-private-field": "private-response-marker" });
+      return "private-response-body";
+    });
+    const output = await s.launch(s.event());
+    assert.equal(JSON.parse(output).decision, "force_ask");
+    assert.equal(s.requests.length, 1);
+    assert.equal(s.audit().failure, "transport");
+    assert.equal(s.audit().httpStatus, 401);
+    assert.doesNotMatch(output + fs.readFileSync(s.log, "utf8"), /private-response|synthetic/);
   });
   test(`${wire} empty pair is technical, malformed and mixed verdicts`, async (t) => {
     const s = await stub(t, wire);

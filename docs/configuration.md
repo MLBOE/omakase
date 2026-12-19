@@ -12,7 +12,7 @@ Use a UTF-8 JSON object up to 16 KiB with unique keys and string values. Extra f
 | `api_key_env` | Required environment variable name, using letters, digits and underscores with no leading digit. Its value must be printable nonempty ASCII without spaces. Keep the value out of files and command lines. |
 | `prompt` | Optional. Select `default`, `gpt` or `claude` explicitly. Model names never select a preset. |
 
-GenAI posts to `/v1beta/models/{encoded-model}:generateContent`. OpenAI-compatible Chat Completions posts to `/v1/chat/completions`. The chosen service must support tool calls. Native Anthropic Messages, OpenAI Responses and host account sign-in are unsupported. The local `omakase --check-config` command reports the wire and preset or a generic error. It does not connect to a service.
+GenAI posts to `/v1beta/models/{encoded-model}:generateContent`. OpenAI-compatible Chat Completions posts to `/v1/chat/completions`. The chosen service must support tool calls. Native Anthropic Messages, OpenAI Responses and host account sign-in are unsupported. The local `omakase --check-config` command reports the wire and preset or a short diagnostic that omits configuration values. It does not connect to a service.
 
 ## Legacy environment
 
