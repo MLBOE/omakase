@@ -3,6 +3,8 @@
 import json
 import os
 import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -83,3 +85,21 @@ class ConfigTest(unittest.TestCase):
             os.environ["OMAKASE_CONFIG"] = path
             with self.assertRaisesRegex(hook.Unavailable, "OMAKASE_CONFIG"):
                 hook.review_call("{}")
+
+    def test_entrypoint_invalid_config_asks_without_leaking_or_falling_back(self):
+        self.path.write_text(json.dumps(dict(self.cfg, endpoint="https://user:sensitive-value@example.invalid")))
+        command = [sys.executable, "-I", hook.__file__]
+        check = subprocess.run([*command, "--check-config"], capture_output=True, timeout=5)
+        self.assertNotEqual(check.returncode, 0)
+        self.assertIn(b"endpoint", check.stderr)
+        self.assertNotIn(b"sensitive-value", check.stderr)
+        action = {"toolCall": {"name": "run_command", "args": {"BypassSandbox": True, "CommandLine": "true"}}}
+        result = subprocess.run(command, input=json.dumps(action), text=True, capture_output=True, timeout=5, check=True)
+        self.assertEqual(json.loads(result.stdout)["decision"], "force_ask")
+        self.assertNotIn("sensitive-value", result.stdout + result.stderr + hook.log_path().read_text())
+
+    def test_pi_invalid_and_oversize_stdin_never_grant(self):
+        for data in (b"{}", b"[]", b"{", b" " * 1048577):
+            result = subprocess.run([sys.executable, "-I", hook.__file__, "--pi"], input=data,
+                                    capture_output=True, timeout=5, check=True)
+            self.assertEqual(result.stdout, b"unavailable\n")

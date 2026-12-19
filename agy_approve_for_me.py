@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""PreToolUse adapter for agy 1.5.25's bounded command adjudicator.
+"""Omakase bounded reviewer and adapters for agy PreToolUse and Pi tool_call.
 
 Host commands and excluded file operations use a bounded adjudicator;
 ordinary rooted files use the owner's instruction-blind deterministic policy.
@@ -440,6 +440,8 @@ def instruction_files(event, target=None):
     appears once; existence is not checked. Names match exactly as these files are loaded; other
     instruction-like names are protected by PROTECTED_WRITE, not read here.
     """
+    if "_pi" in event:
+        return event["_pi"]["instructions"]
     starts = workspace_roots(event) + [os.path.realpath(event.get("cwd") or os.getcwd())]
     if target:
         starts.append(os.path.dirname(target))
@@ -1343,7 +1345,7 @@ def reviewer_settings():
         match = re.fullmatch(r"(https?)://([A-Za-z0-9.-]+)(?::([0-9]{1,5}))?((?:/[A-Za-z0-9._~-]+)*)", base)
         if (not match or not 1 <= int(match[3] or 443) <= 65535
                 or any(part in (".", "..") for part in match[4].split("/"))
-                or any(not label or label.startswith("-") or label.endswith("-") for label in match[2].split("."))
+                or any(not 1 <= len(label) <= 63 or label.startswith("-") or label.endswith("-") for label in match[2].split("."))
                 or (match[1] == "http" and match[2] != "127.0.0.1")):
             raise Unavailable("Expected an HTTPS endpoint base or HTTP on 127.0.0.1.")
     else:
@@ -1390,7 +1392,7 @@ def review_call(context_text, settings=None):
         body = {"model": model, "temperature": 0, "stream": False,
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": context_text}]}
     else:
-        raise Unavailable(f"Review unavailable: unknown AGY_LLM_GATEWAY_WIRE_PROTOCOL {protocol!r}.")
+        raise Unavailable("Review unavailable: expected genai or openai for AGY_LLM_GATEWAY_WIRE_PROTOCOL.")
     return url, headers, body, protocol, cafile
 
 
@@ -1441,8 +1443,11 @@ def fit_first_request(event, name, args, why):
     turns, then instruction text, each reduction marked in the context so the reviewer treats the
     omitted evidence as unknown. Commands are never paged.
     """
-    records = read_transcript(event)
-    calls = earlier_calls(attribute_trajectory(event, records[0]), name, args)
+    if "_pi" in event:
+        records, calls = event["_records"], []
+    else:
+        records = read_transcript(event)
+        calls = earlier_calls(attribute_trajectory(event, records[0]), name, args)
     memo = event.get("_memo")
     event = {**event, "_records": records, "_calls": calls, "_original_args": args}
     shown, proposed, limits = args, {}, {}
@@ -1675,6 +1680,10 @@ def inspection_path(event, path):
     if not os.path.isabs(raw):
         raw = os.path.join(event.get("cwd") or os.getcwd(), raw)
     real = os.path.realpath(raw)
+    if "_pi" in event:
+        private = [os.path.realpath(p) for p in event["_pi"]["privateDirs"] if p]
+        if under(real, private) or real.lower().endswith(".jsonl"):
+            raise PermissionError("session data withheld")
     if SECRET_PATH.search(raw) or SECRET_PATH.search(real):
         raise PermissionError("credential-looking path withheld")
     return real
@@ -2444,6 +2453,8 @@ def decide(event, name, args):
 def main():
     try:
         event = json.load(sys.stdin)
+        if isinstance(event, dict):
+            event.pop("_pi", None)  # only the explicit --pi entrypoint can supply Pi provenance
         tool = event.get("toolCall") or {}
         name, args = tool.get("name"), tool.get("args") or {}
         if not isinstance(args, dict):
@@ -2464,5 +2475,52 @@ def main():
                    "seconds": round(clock() - STARTED, 2)})
 
 
+def pi_review(request):
+    """Translate one Pi preflight. Deliberately skip agy grants, fast paths, history and memo state."""
+    tool, args, cwd = request["tool"], request["input"], request["cwd"]
+    if not isinstance(args, dict) or not os.path.isabs(cwd):
+        raise ValueError("invalid Pi action")
+    if tool in ("bash", "powershell"):
+        name = "run_command"
+        args = {"CommandLine": args["command"], "BypassSandbox": True, "shell": tool,
+                "timeout": args.get("timeout")}
+    else:
+        name = {"read": "read_file", "write": "write_file", "edit": "edit_file",
+                "find": "find", "grep": "grep", "ls": "ls"}[tool]
+        args = dict(args)
+        args["Path"] = args.pop("path")
+    records = [{"type": "USER_INPUT", "content": text} for text in request["turns"]]
+    event = {"cwd": cwd, "workspacePaths": [cwd], "_pi": request,
+             "_records": (records, request["omitted"])}
+    why = (f"Pi built-in {tool} on the persistent host. No sandbox or snapshot. "
+           "Only matched live user input is included. History of tool effects is unknown. "
+           "If transcript_start_omitted, user restrictions may be missing. Ask if relevant.")
+    decision, _, fields = model_review(event, name, args, why)
+    # No model text, paths, credentials or diagnostic exception strings on Pi's output channel.
+    if "failure" in fields:
+        return "unavailable"
+    return decision
+
+
+def pi_main():
+    """One bounded JSON object in, one fixed token out. Invalid input cannot request a grant."""
+    try:
+        data = sys.stdin.buffer.read(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024:
+            raise ValueError("oversized request")
+        print(pi_review(unique_json(data.decode("utf-8"))))
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        print("unavailable")
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--pi"]:
+        pi_main()
+    elif sys.argv[1:] == ["--check-config"]:
+        try:
+            _, _, _, protocol, _ = review_call("{}")
+        except Unavailable as error:
+            sys.exit(str(error))
+        print(f"Reviewer settings loaded ({protocol}). No request sent.")
+    else:
+        main()
