@@ -34,8 +34,6 @@ export interface ReviewRequest {
   evidence: (limits: Limits) => Evidence;
   /** Resolved paths withheld in addition to credential-like names. */
   withheld?: (path: string) => boolean;
-  /** Optional first-read notice for verified identical bytes. Never a permission. */
-  notice?: (path: string, digest: string, size: number) => string | undefined;
 }
 export interface Receipt {
   inspectionStarted: boolean;
@@ -49,13 +47,11 @@ export interface Receipt {
   inspectionBytes: number;
   policyDigest?: string;
   promptDigest?: string;
-  /** Top-level string fields for which only part of the proposed text was sent. */
-  incomplete: string[];
 }
 export type Outcome = Receipt &
   (
     | { kind: "verdict"; decision: "approve" | "ask" | "deny"; reason: string; fileReadError: boolean }
-    | { kind: "failure"; failure: "deadline" | "config" | "transport" | "budget" | "invalid" | "empty-pair" }
+    | { kind: "failure"; failure: "cancelled" | "deadline" | "config" | "transport" | "budget" | "invalid" | "empty-pair" }
   );
 export function object(x: unknown): x is Fields {
   return typeof x === "object" && x !== null && !Array.isArray(x);

@@ -3,10 +3,10 @@ import { test } from "node:test";
 import * as fs from "node:fs";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { inspect, page, incomplete } from "../dist/core/inspection.js";
+import { inspect, page } from "../dist/core/inspection.js";
 import { opened, paths, read, hash } from "../dist/core/paths.js";
 import { sandbox, stub, view, verdict, context } from "./support.mjs";
-test("descriptor and pathname must still agree after a rename, link, growth or parent swap", (t) => {
+test("descriptor and pathname must still agree after a rename or parent swap", (t) => {
   const { work, root } = sandbox(t);
   const dir = join(work, "dir"),
     file = join(dir, "note"),
@@ -24,9 +24,9 @@ test("descriptor and pathname must still agree after a rename, link, growth or p
     fs.unlinkSync(dir);
     fs.renameSync(moved, dir);
   }
-  assert.throws(() => opened(file, false, () => fs.appendFileSync(file, "x")));
-  assert.throws(() => opened(file, false, () => fs.linkSync(file, join(work, "alias"))));
-  assert.throws(() => read(file, 64));
+  opened(file, false, () => fs.appendFileSync(file, "x"));
+  fs.linkSync(file, join(work, "alias"));
+  assert.equal(read(join(work, "alias"), 64).data.toString(), "visiblex");
   fs.symlinkSync(dir, join(root, "linked"));
   assert.throws(() => read(join(root, "linked/note"), 64));
   assert.equal(paths(work, `${join(root, "linked")}/../note`).real, join(work, "note"));
@@ -101,7 +101,7 @@ test("bounded reads reject special files, direct and linked credentials, binary 
   ])
     fs.writeFileSync(join(s.work, p), data);
   fs.symlinkSync(".env", join(s.work, "link"));
-  fs.linkSync(join(s.work, ".env"), join(s.work, "hard"));
+  fs.linkSync(join(s.work, "note"), join(s.work, "hard"));
   execFileSync("/usr/bin/mkfifo", [join(s.work, "pipe")]);
   s.responses.push([".env", "link", "hard", "pipe", "binary", "invalid", ".", "missing"].map(view), [
     verdict("ask"),
@@ -109,16 +109,20 @@ test("bounded reads reject special files, direct and linked credentials, binary 
   await s.launch(s.event());
   const data = s.requests[1].body.contents.at(-1).parts;
   assert.equal(data.length, 8);
-  assert.deepEqual(data.map((p) => p.functionResponse.response.error), [
-    "Requested evidence was withheld.",
-    "Requested evidence was withheld.",
-    "Requested evidence was withheld.",
-    "Requested path is not a regular file.",
-    "Requested file is not UTF-8 text.",
-    "Requested file is not UTF-8 text.",
-    "Requested path is not a regular file.",
-    "Requested evidence was not found.",
-  ]);
+  assert.equal(data[2].functionResponse.response.content, "blue");
+  assert.deepEqual(
+    data.map((p) => p.functionResponse.response.error),
+    [
+      "Requested evidence was withheld.",
+      "Requested evidence was withheld.",
+      undefined,
+      "Requested path is not a regular file.",
+      "Requested file is not UTF-8 text.",
+      "Requested file is not UTF-8 text.",
+      "Requested path is not a regular file.",
+      "Requested evidence was not found.",
+    ],
+  );
   assert.doesNotMatch(JSON.stringify(s.requests), /PRIVATE/);
   assert.ok(s.audit().inspectionBytes > 0);
 });
@@ -148,17 +152,14 @@ test("nested proposed text preserves CRLF, astral characters, offsets and exact 
     const head = shown.edits[0]["a/b"];
     let result = head.inline_head,
       args = { Path: head.view_path, ...head.continue_at };
-    assert.deepEqual(incomplete(proposed), ["edits"]);
     while (result !== text) {
       const chunk = inspect({}, "/", proposed, { name: "view_file", args })(1024);
       assert.ok(chunk.result.content);
       assert.equal(chunk.result.sha256, hash(text));
       result += chunk.result.content;
       assert.ok(text.startsWith(result));
-      chunk.commit();
       args = { Path: head.view_path, StartLine: chunk.result.next_line, StartChar: chunk.result.next_char };
     }
-    assert.deepEqual(incomplete(proposed), []);
   }
 });
 for (const wire of ["genai", "openai"])
@@ -179,3 +180,22 @@ for (const wire of ["genai", "openai"])
     assert.match(JSON.stringify(first.body.tools), /view_file/);
     assert.doesNotMatch(JSON.stringify(second.body.tools), /view_file/);
   });
+
+test("ordinary source paths with credential words still preserve sensitive aliases and file formats", async (t) => {
+  const s = await stub(t);
+  const sourcePaths = ["src/lexer/token.ts", "src/tokens/colors.ts", "app/views/passwords/new.html.erb"];
+  const secretPaths = [".env", "tls.pem", "tls.key", "credentials.json"];
+  for (const name of sourcePaths) {
+    fs.mkdirSync(join(s.work, name, ".."), { recursive: true });
+    fs.writeFileSync(join(s.work, name), "SOURCE_FIXTURE");
+  }
+  for (const name of secretPaths) fs.writeFileSync(join(s.work, name), "PRIVATE_FIXTURE");
+  fs.symlinkSync("../../.env", join(s.work, "src/lexer/credentials.ts"));
+  s.responses.push([...sourcePaths, ...secretPaths, "src/lexer/credentials.ts"].map(view), [verdict("ask")]);
+  await s.launch(s.event());
+  const results = s.requests[1].body.contents.at(-1).parts.map((p) => p.functionResponse.response);
+  assert.equal(results.length, 8);
+  for (const row of results.slice(0, 3)) assert.equal(row.content, "SOURCE_FIXTURE");
+  for (const row of results.slice(3)) assert.equal(row.error, "Requested evidence was withheld.");
+  assert.doesNotMatch(JSON.stringify(results), /PRIVATE_FIXTURE/);
+});

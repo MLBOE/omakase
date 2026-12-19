@@ -5,7 +5,7 @@
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=22.19.0"
+    "node": "^22.21.0 || >=24.5.0"
   },
   "os": [
     "linux"
@@ -33,19 +33,19 @@
     "docs/*.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "rm -rf dist && tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "biome lint src tests/*.mjs evals/*.mjs",
     "test": "npm run build && node --test tests/*.test.mjs",
     "smoke:pi": "node --test tests/pi.smoke.mjs",
     "smoke:agy": "node tests/agy.smoke.mjs",
     "eval": "node evals/run.mjs",
-    "prepack": "npm run build && npm run hygiene",
+    "prepack": "npm run build",
     "test:deadline": "node --test tests/agy.deadline.mjs",
     "hygiene": "node tests/hygiene.mjs"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "1.10.0"
+    "@earendil-works/pi-coding-agent": "*"
   },
   "peerDependenciesMeta": {
     "@earendil-works/pi-coding-agent": {

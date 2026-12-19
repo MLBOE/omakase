@@ -3,9 +3,7 @@ import { settings } from "../../settings.js";
 import { instructions } from "../../core/paths.js";
 import { object, check, type Fields, type Outcome, shorten } from "../../core/types.js";
 import { location } from "./paths.js";
-import { history } from "./history.js";
-import { uuid } from "./trajectory.js";
-import { reuse } from "./state.js";
+import { history, uuid } from "./history.js";
 const writes = new Set([
   "write_file",
   "edit_file",
@@ -19,7 +17,6 @@ interface Result {
   decision: Decision;
   reason: string;
   audit?: Fields;
-  remember?: () => void;
 }
 export function decisionFor(result: Outcome, mutating: boolean): Decision {
   if (result.kind === "failure")
@@ -36,7 +33,7 @@ export async function decide(event: unknown, deadline: number): Promise<Result> 
     return { decision: "allow", reason: "Outside review scope." };
   if (command) {
     check(typeof input.CommandLine === "string" && input.CommandLine);
-    if (input.BypassSandbox === undefined || input.BypassSandbox === false)
+    if (input.BypassSandbox == null || input.BypassSandbox === false)
       return { decision: "allow", reason: "Sandbox policy applies." };
   }
   const target = command ? undefined : (input.Path ?? input.TargetFile);
@@ -59,8 +56,7 @@ export async function decide(event: unknown, deadline: number): Promise<Result> 
       reason: "Ordinary file. Main agent must follow applicable instructions.",
       audit: { ...audit, path: "file_fast", attempts: 0 },
     };
-  const previous = await history(event, name, input);
-  const memo = command ? undefined : reuse(event.conversationId);
+  const previous = history(event, name, input);
   const args = { ...input };
   delete args.toolSummary;
   const result = await review(
@@ -76,7 +72,6 @@ export async function decide(event: unknown, deadline: number): Promise<Result> 
         ...previous(limits),
         standing_instructions: instructions(loc.rules, limits.instructions),
       }),
-      notice: memo?.notice,
     },
     settings,
     deadline,
@@ -88,22 +83,20 @@ export async function decide(event: unknown, deadline: number): Promise<Result> 
       : decision === "deny"
         ? "Technical stop. Review incomplete. Retry with narrower scope."
         : "Review unavailable. Fresh permission required.";
-  const { attempts, requestBytes, inspectionBytes, inspectionStarted, calls, promptDigest, policyDigest, httpStatus, configCode } =
-    result;
-  const dest = loc.dest;
-  const remember =
-    decision === "auto_approve" &&
-    name === "write_file" &&
-    dest &&
-    dest.raw === dest.real &&
-    memo &&
-    !result.incomplete.includes("Content")
-      ? () => memo.record(dest.real, args, deadline)
-      : undefined;
+  const {
+    attempts,
+    requestBytes,
+    inspectionBytes,
+    inspectionStarted,
+    calls,
+    promptDigest,
+    policyDigest,
+    httpStatus,
+    configCode,
+  } = result;
   return {
     decision,
     reason,
-    remember,
     audit: {
       ...audit,
       path: result.kind === "verdict" ? "model" : "error",

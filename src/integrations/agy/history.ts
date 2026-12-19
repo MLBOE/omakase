@@ -3,13 +3,20 @@ import { realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { read } from "../../core/paths.js";
 import { parse, utf8, object, chars, shorten, type Fields, type Limits } from "../../core/types.js";
-import { attribute, uuid, type RecordEntry } from "./trajectory.js";
+import { selectTurns } from "../../core/turns.js";
+
+export const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+interface RecordEntry extends Fields {
+  type: string;
+  step_index?: number;
+  tool_calls?: Fields[];
+}
 
 function transcript(path: string) {
   const records: RecordEntry[] = [];
   let gaps = false;
   try {
-    const { data, partial } = read(realpathSync.native(path), 4194304, { tail: true, allowAppend: true });
+    const { data, partial } = read(realpathSync.native(path), 4194304, true);
     const boundary = data.indexOf(10);
     let start = partial ? (boundary < 0 ? data.length : boundary + 1) : 0;
     while (start < data.length) {
@@ -38,31 +45,15 @@ function transcript(path: string) {
     return { records: [], startOmitted: true, gaps: false, available: false };
   }
 }
-function turns(records: RecordEntry[], limit: number, fallback?: string) {
-  const max = Math.min(12000, Math.floor(limit / 2));
-  const all = records.flatMap((r, index) =>
+function genuineTurns(records: RecordEntry[]) {
+  return records.flatMap((r, index) =>
     r.type === "USER_INPUT" &&
     [undefined, null, "USER", "USER_EXPLICIT"].includes(r.source as string) &&
     typeof r.content === "string" &&
     r.content
-      ? [{ index, text: shorten(r.content, max) }]
+      ? [{ index, text: r.content }]
       : [],
   );
-  if (!all.length) return { texts: fallback ? [shorten(fallback, max)] : [], shown: [], partial: !!fallback };
-  const kept = [all[0]];
-  let room = limit - chars(all[0].text);
-  for (let i = all.length - 1; i > 0; i--) {
-    const size = chars(all[i].text);
-    if (size > room) break;
-    kept.push(all[i]);
-    room -= size;
-  }
-  kept.sort((a, b) => a.index - b.index);
-  const omitted = all.length - kept.length;
-  const texts = kept.map((x) => x.text);
-  if (omitted) texts.splice(1, 0, `[${omitted} user turns omitted; restrictions unknown]`);
-  const shown = kept.map(({ index }, k) => ({ index, position: k && omitted ? k + 1 : k }));
-  return { texts, shown, partial: !!omitted || kept.some((x) => x.text !== records[x.index].content) };
 }
 function outcome(name: unknown, r: RecordEntry) {
   if (r.status === "RUNNING") return "running in the background, not finished";
@@ -90,7 +81,7 @@ function compact(x: unknown): unknown {
     );
   return x;
 }
-function steps(records: RecordEntry[], verified: Set<RecordEntry>, name: string, args: Fields) {
+function steps(records: RecordEntry[], name: string, args: Fields) {
   const byStep = new Map<number, RecordEntry[]>(),
     claims = new Map<number, RecordEntry[]>();
   const planners = records.filter((r) => r.type === "PLANNER_RESPONSE");
@@ -110,17 +101,10 @@ function steps(records: RecordEntry[], verified: Set<RecordEntry>, name: string,
   }
   function completion(p: RecordEntry, i: number) {
     if (p.step_index === undefined) return;
-    const key = p.step_index + i + 1,
-      known = verified.has(p);
-    const all = byStep.get(key) ?? [],
-      owners = claims.get(key) ?? [];
-    if ((known ? owners.filter((o) => verified.has(o)) : owners).length !== 1) return;
-    const group = known ? all.filter((r) => verified.has(r)) : all;
-    if (
-      new Set(group.map((r) => r.created_at)).size !== 1 ||
-      group.some((r) => r.type !== "GENERIC" || verified.has(r) !== known)
-    )
-      return;
+    const key = p.step_index + i + 1;
+    const group = byStep.get(key) ?? [];
+    if (claims.get(key)?.length !== 1) return;
+    if (new Set(group.map((r) => r.created_at)).size !== 1 || group.some((r) => r.type !== "GENERIC")) return;
     const finished = group.filter((r) => r.status !== "RUNNING");
     if (new Set(finished.map((r) => outcome(p.tool_calls?.[i].name, r))).size > 1) return;
     return finished.at(-1) ?? group.at(-1);
@@ -181,10 +165,10 @@ function steps(records: RecordEntry[], verified: Set<RecordEntry>, name: string,
   }
   return { actions, prose };
 }
-export async function history(event: Fields, name: string, args: Fields) {
+export function history(event: Fields, name: string, args: Fields) {
   const path = String(event.transcriptPath ?? ""),
     { records, startOmitted, gaps } = transcript(path);
-  const { actions, prose } = steps(records, await attribute(path, records, outcome), name, args);
+  const { actions, prose } = steps(records, name, args);
   const delegated = !records.some((r) => r.type === "USER_INPUT");
   const first = records[0];
   const task =
@@ -214,9 +198,11 @@ export async function history(event: Fields, name: string, args: Fields) {
     !records.length && !(startOmitted && path) && !root && typeof event.lastUserInput === "string"
       ? event.lastUserInput
       : undefined;
+  const localTurns = fallback ? [{ index: -1, text: fallback }] : genuineTurns(records);
+  const rootTurns = root && genuineTurns(root.records);
   return (limits: Limits) => {
-    const user = turns(records, limits.user, fallback);
-    const parent = root && turns(root.records, limits.user);
+    const user = selectTurns(localTurns, limits.user);
+    const parent = rootTurns && selectTurns(rootTurns, limits.user);
     const recent: unknown[] = [],
       assistant: unknown[] = [];
     let room = limits.history;
@@ -229,7 +215,11 @@ export async function history(event: Fields, name: string, args: Fields) {
       recent.unshift(actions[i]);
     }
     room = limits.assistant;
-    for (const { index, position } of user.shown.reverse()) {
+    for (const {
+      turn: { index },
+      position,
+    } of user.shown.reverse()) {
+      if (index < 0) continue;
       const text = prose(index);
       if (!text) continue;
       const size = chars(JSON.stringify(text));
@@ -243,7 +233,9 @@ export async function history(event: Fields, name: string, args: Fields) {
     return {
       user_turns: user.texts,
       transcript_start_omitted: startOmitted,
-      transcript_gaps: gaps ? "Some transcript records were unreadable or incomplete; restrictions unknown." : undefined,
+      transcript_gaps: gaps
+        ? "Some transcript records were unreadable or incomplete; restrictions unknown."
+        : undefined,
       recent_agent_actions: recent,
       preceding_assistant_context: assistant.length ? assistant : undefined,
       delegated_task: task,

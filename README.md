@@ -11,7 +11,7 @@ Omakase gives a coding agent a second opinion before it acts. A separate model c
 
 ## Install and check once
 
-Use Linux with Node.js 22.19.0 or newer. The tested combination is Linux x64, Node 22.22.0, agy 1.5.32 and Pi 1.10.0. Build a local tarball from a trusted source checkout. No registry release is assumed.
+Use Linux with Node.js 22.21+ (within Node 22) or 24.5+. The tested combination is Linux x64, Node 22.22.0, agy 1.5.32 and Pi 1.10.0. Build a local tarball from a trusted source checkout. No registry release is assumed.
 
 ```sh
 npm ci --ignore-scripts
@@ -31,7 +31,7 @@ A successful check loads the selected settings and prompt assets locally. It sen
 
 ## Antigravity CLI
 
-Merge this entry into `~/.gemini/config/hooks.json`, preserving your other hooks. Replace both example paths with the absolute paths from `command -v node` and `printf '%s\n' "$package"`. Use a stable installation outside your project. Keep the **60-second host timeout** for the 45-second review.
+Merge this entry into `~/.gemini/config/hooks.json`, preserving your other hooks. Replace both example paths with the absolute paths from `command -v node` and `printf '%s\n' "$package"`. Use a stable installation outside your project. Keep that exact Node executable available when upgrading your runtime. Keep the **60-second host timeout** for the 45-second review.
 
 ```json
 {
@@ -58,6 +58,6 @@ With Pi 1.10.0 and an agent model configured, load the installed package directo
 pi --no-extensions -e "$package"
 ```
 
-Ask Pi to read a README. A built-in read goes through review even in the workspace. Print mode has no confirmation UI. Check tool errors and stderr because Pi can exit successfully after a blocked call. Load only trusted extensions. The package supplies a Pi extension and uses Pi's standard Bash executor with the reviewed command prefix.
+Ask Pi to read a README. A built-in read goes through review even in the workspace. Print mode has no confirmation UI. Check tool errors and stderr because Pi can exit successfully after a blocked call. Load only trusted extensions. The package supplies a Pi extension and uses Pi's standard Bash executor with the reviewed prefix and configured shell.
 
 For upgrades, see [cutover and rollback](docs/operations.md). For development, see [architecture and isolated verification](docs/development.md).

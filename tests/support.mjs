@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 export const fixture = (name) =>
   JSON.parse(fs.readFileSync(new URL(`./fixtures/${name}.json`, import.meta.url)));
 export const hook = resolve(process.env.PACKAGE_ROOT ?? ".", "dist/integrations/agy/bin.js");
-export const worker = resolve("dist/integrations/pi/worker.js");
+export const piFixture = resolve("tests/pi.fixture.mjs");
 export const command = { name: "run_command", args: { BypassSandbox: true, CommandLine: "printf green" } };
 export const verdict = (decision = "approve") => ({
   name: "submit_verdict",

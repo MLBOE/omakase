@@ -7,15 +7,16 @@ import { paths, secret, under } from "../../core/paths.js";
 import { configPath, packageRoot } from "../../core/config.js";
 import { check, type Fields } from "../../core/types.js";
 export function location(event: Fields, target?: string) {
-  const cwd = typeof event.cwd === "string" ? event.cwd : process.cwd();
+  const cwd = typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd();
   check(event.cwd === undefined || typeof event.cwd === "string");
   check(typeof cwd === "string" && isAbsolute(cwd));
-  const workspaces = event.workspacePaths ?? [];
+  const rawWorkspaces = event.workspacePaths ?? [];
   check(
-    Array.isArray(workspaces) &&
-      workspaces.length <= 128 &&
-      workspaces.every((w) => typeof w === "string" && isAbsolute(w)),
+    Array.isArray(rawWorkspaces) &&
+      rawWorkspaces.length <= 128 &&
+      rawWorkspaces.every((w) => typeof w === "string" && (!w || isAbsolute(w))),
   );
+  const workspaces = rawWorkspaces.filter(Boolean);
   const home = fs.realpathSync.native(homedir());
   const roots = workspaces.map((w) => paths(cwd, w));
   const artifact =
@@ -53,7 +54,7 @@ export function location(event: Fields, target?: string) {
       if (
         [raw, real].some(
           (p) =>
-            secret.test(p) ||
+            secret(p) ||
             protectedPath.test(p) ||
             under(p, resolve(packageRoot)) ||
             p === config.raw ||
@@ -78,5 +79,5 @@ export function location(event: Fields, target?: string) {
       return false;
     }
   }
-  return { cwd, workspaces, agent_artifact_dir, rules, ordinary, dest };
+  return { cwd, workspaces, agent_artifact_dir, rules, ordinary };
 }

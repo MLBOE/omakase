@@ -4,7 +4,7 @@
 
 The two host adapters construct an effective action and supply bounded evidence to `src/core/review.ts`. The core owns request fitting, deadlines, inspection, provider codecs and verdict validation. A result carries either a policy verdict or a technical failure, plus whether inspection started, counts and digest evidence. The adapters map outcomes to host decisions. The shared launcher resolver in `src/settings.ts` owns legacy environment names.
 
-The agy bin supervises a worker that writes its decision before optional state and audit work. The bin catches missing worker output, emits a single decision object and exits zero in hook mode. The 46.5-second process limit bounds synchronous work around a 45-second review. A failure before Node starts remains a native hook failure. Pi uses a JSON stdin pipe with a 1 MiB input limit, a 1 KiB reply limit and a 50-second child watchdog. It checks session binding, cancellation and UI responses in the host process.
+The agy bin supervises a worker that writes its decision before optional audit work. The bin catches missing worker output, emits a single decision object and exits zero in hook mode. The 46.5-second process limit bounds synchronous work around a 45-second review. A failure before Node starts remains a native hook failure. Pi calls the reviewer in-process, sharing the 45-second network deadline and tying cancellation to its host invocation and session. Synchronous file inspection runs in the host process.
 
 | Bound | Limit per review |
 | --- | --- |
@@ -21,7 +21,7 @@ For another integration, keep source authentication, target resolution, shortcut
 
 ## Disposable checks
 
-Use a clean archive, Linux with Bubblewrap and util-linux, and Node 22.19.0 or newer. The Pi terminal checks require `script` and a working pseudo-terminal. Supply the installed agy executable's absolute path before resetting HOME. The lockfile pins Pi 1.10.0 for the SDK and default CLI. To check an installed CLI instead, pass its absolute executable via `PI_CLI`. Use a fresh temporary directory for every run.
+Use a clean archive, Linux with Bubblewrap and Node 22.21+ (within Node 22) or 24.5+. The TLS fixture requires OpenSSL. The Pi terminal checks require `script` and a working pseudo-terminal. Supply the installed agy executable's absolute path before resetting HOME. The lockfile pins Pi 1.10.0 for the SDK and default CLI. To check an installed CLI instead, pass its absolute executable via `PI_CLI`. Use a fresh temporary directory for every run.
 
 ```sh
 box=$(mktemp -d)

@@ -15,13 +15,8 @@ function lines(s: string) {
   if (offset < s.length) result.push(s.slice(offset));
   return result;
 }
-interface Proposal {
-  text: string;
-  head: number;
-  spans: [number, number][];
-}
 export function page(args: Fields, limit: number) {
-  const proposed = new Map<string, Proposal>();
+  const proposed = new Map<string, string>();
   let total = 0;
   function walk(v: unknown, pointer: string[]): unknown {
     if (Array.isArray(v)) return v.map((item, i) => walk(item, [...pointer, String(i)]));
@@ -33,7 +28,7 @@ export function page(args: Fields, limit: number) {
     total += chars(v);
     check(total <= 512 * 1024);
     const path = `proposed://${pointer.join("/")}`;
-    proposed.set(path, { text: v, head: limit, spans: [] });
+    proposed.set(path, v);
     let left = limit,
       line = 1;
     const parts = lines(v);
@@ -53,18 +48,6 @@ export function page(args: Fields, limit: number) {
   }
   const shown = walk(args, []) as Fields;
   return { proposed, shown };
-}
-export function incomplete(map: Map<string, Proposal>) {
-  const fields: string[] = [];
-  for (const [path, p] of map) {
-    let offset = p.head;
-    for (const [a, b] of p.spans.sort((x, y) => x[0] - y[0])) {
-      if (a > offset) break;
-      offset = Math.max(offset, b);
-    }
-    if (offset < chars(p.text)) fields.push(decodeURIComponent(path.slice(11).split("/")[0]));
-  }
-  return fields;
 }
 function directory(path: string) {
   return opened(path, true, (fd) => {
@@ -105,37 +88,41 @@ export function inspectionError(error: unknown) {
   return "Requested evidence could not be read safely.";
 }
 /** Return a result builder so byte fitting never reopens a path or counts an undelivered page. */
-export function inspect(req: ReviewRequest, cwd: string, proposals: Map<string, Proposal>, call: Call) {
+export function inspect(req: ReviewRequest, cwd: string, proposals: Map<string, string>, call: Call) {
   const arg = call.args;
   if (typeof arg.Path !== "string" || !arg.Path) throw new EvidenceError("invalid_request");
   const prop = proposals.get(arg.Path);
-  let path = arg.Path,
-    alias = false;
+  let path = arg.Path;
   if (!prop) {
     if (path.startsWith("proposed://")) throw new EvidenceError("invalid_request");
     const { raw, real } = paths(cwd, path);
-    if (secret.test(raw) || secret.test(real) || req.withheld?.(real)) throw new EvidenceError("withheld");
+    if (secret(raw) || secret(real) || req.withheld?.(real)) throw new EvidenceError("withheld");
     path = real;
-    alias = raw !== real;
   }
   if (call.name === "list_dir") {
     if (prop || Object.keys(arg).length !== 1) throw new EvidenceError("invalid_request");
     const result = directory(path);
     return () => ({ result });
   }
-  if (call.name !== "view_file" || Object.keys(arg).some((k) => !["Path", "StartLine", "StartChar", "EndLine"].includes(k)))
+  if (
+    call.name !== "view_file" ||
+    Object.keys(arg).some((k) => !["Path", "StartLine", "StartChar", "EndLine"].includes(k))
+  )
     throw new EvidenceError("invalid_request");
   const { StartLine: start = 1, StartChar: column = 1, EndLine: end = Number.MAX_SAFE_INTEGER } = arg;
-  if (typeof start !== "number" || typeof column !== "number" || typeof end !== "number" ||
-    ![start, column, end].every(Number.isSafeInteger) || start < 1 || column < 1 || end < start)
+  if (
+    typeof start !== "number" ||
+    typeof column !== "number" ||
+    typeof end !== "number" ||
+    ![start, column, end].every(Number.isSafeInteger) ||
+    start < 1 ||
+    column < 1 ||
+    end < start
+  )
     throw new EvidenceError("invalid_range");
-  const { data, partial } = prop
-    ? { data: Buffer.from(prop.text), partial: false }
-    : read(path, 4 * 1024 * 1024);
+  const { data, partial } = prop ? { data: Buffer.from(prop), partial: false } : read(path, 4 * 1024 * 1024);
   if (data.includes(0)) throw new EvidenceError("binary");
   const digest = partial ? null : hash(data);
-  const notice = !alias && !prop && digest ? req.notice?.(path, digest, data.length) : undefined;
-  if (notice) return () => ({ result: { path, sha256: digest, notice } });
   let text: string;
   try {
     text = utf8(data, partial);
@@ -149,7 +136,6 @@ export function inspect(req: ReviewRequest, cwd: string, proposals: Map<string, 
   }
   if (column > 1 && (start > parts.length || column > chars(parts[start - 1])))
     throw new EvidenceError("invalid_range");
-  const offset = prop ? chars(parts.slice(0, start - 1).join("")) + column - 1 : 0;
   const selected = parts.slice(start - 1, Math.min(end, start + 1599));
   if (selected.length && column > 1)
     selected[0] = Array.from(selected[0])
@@ -190,7 +176,6 @@ export function inspect(req: ReviewRequest, cwd: string, proposals: Map<string, 
         next_char: nextChar,
         line_continues: !!nextChar,
       },
-      commit: () => prop?.spans.push([offset, offset + chars(content)]),
     };
   };
 }

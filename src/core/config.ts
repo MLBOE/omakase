@@ -1,8 +1,9 @@
 import { homedir } from "node:os";
 import { join, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
+import { X509Certificate } from "node:crypto";
 import { object, parse } from "./types.js";
-import { textFile, hash } from "./paths.js";
+import { assetText, textFile, hash } from "./paths.js";
 export type Preset = "default" | "gpt" | "claude";
 const setupMessages = {
   config_path: "OMAKASE_CONFIG must be an absolute file path.",
@@ -14,6 +15,7 @@ const setupMessages = {
   model: "Set a valid reviewer model ID.",
   api_key_env: "Set api_key_env to an environment variable name.",
   api_key: "Set the required reviewer key environment variable to a valid token.",
+  ca_cert: "Set the CA certificate path to a readable PEM certificate or bundle.",
   prompt: "Set prompt to default, gpt or claude.",
   prompt_assets: "Packaged reviewer prompt assets are missing or unreadable.",
 } as const;
@@ -33,14 +35,14 @@ export interface Backend {
   headers: Record<string, string>;
   model: string;
   preset: Preset;
+  /** Optional operator-supplied PEM trust roots, loaded during configuration. */
   ca?: string;
 }
 export const packageRoot = fileURLToPath(new URL("../../", import.meta.url));
 export function prompts(preset: Preset) {
   const asset = (name: string) => {
     try {
-      // Package stores can install immutable assets as hard links. This is a fixed package path.
-      const text = textFile(join(packageRoot, "prompts", `${name}.md`), 65536, { allowLinks: true });
+      const text = assetText(join(packageRoot, "prompts", `${name}.md`), 65536);
       requireSetting(text.trim(), "prompt_assets");
       return text;
     } catch {
@@ -64,6 +66,7 @@ export function backend(
   key: string,
   base: string | undefined,
   preset: Preset,
+  caPath?: string,
 ): Backend {
   requireSetting(typeof key === "string" && key && /^[!-~]+$/.test(key), "api_key");
   requireSetting(/^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}$/.test(model), "model");
@@ -71,13 +74,18 @@ export function backend(
   requireSetting(direct || provider === "genai" || provider === "openai", "provider");
   const root = direct ? "https://generativelanguage.googleapis.com" : base?.replace(/\/$/, "");
   requireSetting(root && (!direct || base === undefined), "endpoint");
-  const m = /^(https?):\/\/([a-zA-Z0-9.-]+)(?::([0-9]{1,5}))?((?:\/[a-zA-Z0-9._~-]+)*)$/.exec(root);
+  const m =
+    /^(https?):\/\/([a-zA-Z0-9.-]+|\[[a-fA-F0-9:.]+\])(?::([0-9]{1,5}))?((?:\/[a-zA-Z0-9._~-]+)*)$/.exec(
+      root,
+    );
   requireSetting(
-    m?.[2].split(".").every((x) => x && x.length <= 63 && !x.startsWith("-") && !x.endsWith("-")) &&
+    m &&
+      (m[2].startsWith("[") ||
+        m[2].split(".").every((x) => x && x.length <= 63 && !x.startsWith("-") && !x.endsWith("-"))) &&
       Number(m[3] ?? 443) > 0 &&
       Number(m[3] ?? 443) <= 65535 &&
       !m[4].split("/").some((x) => x === "." || x === "..") &&
-      (m[1] === "https" || m[2] === "127.0.0.1"),
+      URL.canParse(root),
     "endpoint",
   );
   const wire = provider === "openai" ? "openai" : "genai";
@@ -85,6 +93,7 @@ export function backend(
     wire,
     model,
     preset,
+    ca: caPath === undefined ? undefined : readCA(caPath),
     headers: direct ? { "x-goog-api-key": key } : { Authorization: `Bearer ${key}` },
     url:
       root +
@@ -92,6 +101,17 @@ export function backend(
         ? "/v1/chat/completions"
         : `/v1beta/models/${encodeURIComponent(model)}:generateContent`),
   };
+}
+function readCA(path: string) {
+  try {
+    const text = assetText(path, 4 * 1024 * 1024);
+    const certificates = text.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g);
+    requireSetting(certificates?.length, "ca_cert");
+    for (const pem of certificates) new X509Certificate(pem);
+    return text;
+  } catch {
+    throw new ConfigError("ca_cert");
+  }
 }
 export function configPath() {
   const path = process.env.OMAKASE_CONFIG ?? join(homedir(), ".config/omakase/config.json");
@@ -116,14 +136,17 @@ export function configured(fallback: () => Backend): Backend {
   }
   requireSetting(object(c), "config_json");
   requireSetting(
-    Object.keys(c).every((k) => ["provider", "endpoint", "model", "api_key_env", "prompt"].includes(k)),
+    Object.keys(c).every((k) =>
+      ["provider", "endpoint", "model", "api_key_env", "prompt", "ca_cert"].includes(k),
+    ),
     "config_field",
   );
-  const { provider, endpoint, model, api_key_env: key, prompt = "default" } = c;
+  const { provider, endpoint, model, api_key_env: key, prompt = "default", ca_cert: ca } = c;
   requireSetting(typeof provider === "string", "provider");
   requireSetting(endpoint === undefined || typeof endpoint === "string", "endpoint");
   requireSetting(typeof model === "string", "model");
   requireSetting(typeof key === "string" && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(key), "api_key_env");
   requireSetting(prompt === "default" || prompt === "gpt" || prompt === "claude", "prompt");
-  return backend(provider, model, process.env[key] ?? "", endpoint, prompt);
+  requireSetting(ca === undefined || (typeof ca === "string" && isAbsolute(ca)), "ca_cert");
+  return backend(provider, model, process.env[key] ?? "", endpoint, prompt, ca);
 }

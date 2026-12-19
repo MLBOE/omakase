@@ -1,5 +1,4 @@
 // Pi 1.10.0 extension. Only the reviewer may turn a built-in call into an automatic grant.
-import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
@@ -12,22 +11,18 @@ import {
   type ToolCallEvent,
 } from "@earendil-works/pi-coding-agent";
 
-const extensionPath = fileURLToPath(import.meta.url);
-const hook = fileURLToPath(new URL("./worker.js", import.meta.url));
-const builtins = new Set(["powershell", "read", "write", "edit", "grep", "find", "ls"]);
+import { chars, shorten } from "../../core/types.js";
+import { reviewPi, supportsBuiltin } from "./review.js";
 
-function review(data: string, signal?: AbortSignal): Promise<string> {
-  if (Buffer.byteLength(data) > 1024 * 1024) throw Error("oversized review");
-  return new Promise((accept, reject) => {
-    const child = execFile(
-      process.execPath,
-      [hook],
-      { signal, timeout: 50000, killSignal: "SIGKILL", maxBuffer: 1024 },
-      (error, stdout) => (error ? reject(error) : accept(stdout)),
-    );
-    child.stdin?.on("error", reject);
-    child.stdin?.end(data);
-  });
+const extensionPath = fileURLToPath(import.meta.url);
+
+// Escape control characters that could distort a terminal confirmation.
+function visible(text: string) {
+  return text.replace(
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: Escape terminal control characters for display.
+    /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
 }
 
 // Pi resolves relative paths lexically, strips one @, expands ~/ and accepts file URLs.
@@ -43,7 +38,7 @@ function action(event: ToolCallEvent, cwd: string) {
   if (path.startsWith("file://")) path = fileURLToPath(path);
   path = resolve(cwd, path);
   // read may try alternate Unicode spellings of a missing file. Never approve a guessed path.
-  if (tool === "read" && !existsSync(path)) return;
+  if (tool === "read" && !existsSync(path)) return "not_found" as const;
   return { ...input, path };
 }
 
@@ -57,18 +52,20 @@ function block(ctx: ExtensionContext, message: string) {
 export default function omakase(pi: ExtensionAPI) {
   // A persisted role=user alone is ambiguous. Match live input to the actual message object
   // that Pi appends after message_end. Re-check branch membership on every call.
-  let bound = false;
+  let lifetime = new AbortController();
   let witnessed = new WeakMap<object, string>();
   let pending: string | undefined;
   let instructions: string[] = [];
-  pi.on("session_start", () => {
-    bound = true;
+  function resetSession() {
+    lifetime.abort();
     witnessed = new WeakMap();
     pending = undefined;
     instructions = [];
-  });
-  pi.on("session_shutdown", () => {
-    bound = false;
+  }
+  pi.on("session_shutdown", resetSession);
+  pi.on("session_start", () => {
+    resetSession();
+    lifetime = new AbortController();
   });
   pi.on("input", (event) => {
     pending =
@@ -92,52 +89,66 @@ export default function omakase(pi: ExtensionAPI) {
     pending = undefined;
   });
 
-  async function authorize(tool: string, input: Record<string, unknown>, ctx: ExtensionContext) {
+  async function authorize(
+    tool: string,
+    input: Record<string, unknown>,
+    ctx: ExtensionContext,
+    toolSignal?: AbortSignal,
+  ) {
+    const signal = AbortSignal.any([
+      lifetime.signal,
+      ...(ctx.signal ? [ctx.signal] : []),
+      ...(toolSignal ? [toolSignal] : []),
+    ]);
     try {
-      if (!bound || ctx.signal?.aborted) return block(ctx, "Session unavailable.");
-      const generation = witnessed;
-      const turns: string[] = [];
-      let omitted = false;
-      let remaining = 48000;
+      if (signal.aborted) return block(ctx, "Cancelled.");
       const session = ctx.sessionManager;
-      for (const entry of session.getBranch().reverse()) {
+      const turns: string[] = [];
+      let startOmitted = false;
+      let gaps = false;
+      for (const entry of session.getBranch()) {
         if (entry.type !== "message" || entry.message.role !== "user") continue;
         const text = witnessed.get(entry.message);
-        if (!text || text.length > remaining || turns.length >= 64) {
-          omitted = true;
-          continue;
-        }
-        remaining -= text.length;
-        turns.unshift(text);
+        if (text) turns.push(text);
+        else if (!turns.length) startOmitted = true;
+        else gaps = true;
       }
-      const proposal = { tool, input, cwd: ctx.cwd };
-      const result = await review(
-        JSON.stringify({
-          ...proposal,
+      const proposal = { tool, input: structuredClone(input), cwd: ctx.cwd };
+      const result = await reviewPi(
+        proposal,
+        {
           turns,
-          omitted,
-          instructions,
+          startOmitted,
+          gaps,
+          rules: instructions,
           privateDirs: [session.getSessionDir(), resolve(getAgentDir(), "sessions")],
-        }),
-        ctx.signal,
+        },
+        signal,
       );
-      if (!bound || generation !== witnessed || ctx.signal?.aborted) return block(ctx, "Cancelled.");
-      if (result === "approve\n") return;
-      if (result === "deny\n") return block(ctx, "Reviewer denied permission.");
-      if (result !== "ask\n")
+      if (signal.aborted) return block(ctx, "Cancelled.");
+      if (result.kind === "failure")
         return block(ctx, "Review unavailable or incomplete. Check reviewer configuration.");
-      // Escape terminal direction controls that could visually reorder the proposed command.
-      const details = JSON.stringify(proposal).replace(
-        /[\u0080-\u009f\u202a-\u202e\u2066-\u2069]/g,
-        (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+      if (result.decision === "approve") return;
+      if (result.decision === "deny") return block(ctx, "Reviewer denied permission.");
+      if (!ctx.hasUI) return block(ctx, "Cannot obtain explicit confirmation.");
+
+      const details = visible(JSON.stringify(proposal));
+      const reason = shorten(visible(result.reason), 500);
+      const previewBudget = 4096 - chars(reason) - 2;
+      const truncated = chars(details) > previewBudget;
+      if (truncated && tool !== "write" && tool !== "edit")
+        return block(ctx, "Cannot display the complete proposal for confirmation.");
+      const marker = "Preview shortened. Confirmation applies to this call's full file proposal.\n";
+      const preview = truncated ? marker + shorten(details, previewBudget - chars(marker)) : details;
+      const confirmed = await ctx.ui.confirm(
+        "Omakase requires permission for this call",
+        `${reason}\n\n${preview}`,
+        {
+          signal,
+          timeout: 60000,
+        },
       );
-      if (!ctx.hasUI || details.length > 4096) return block(ctx, "Cannot obtain explicit confirmation.");
-      const confirmed = await ctx.ui.confirm("Omakase requires permission for this call", details, {
-        signal: ctx.signal,
-        timeout: 60000,
-      });
-      if (confirmed !== true || !bound || generation !== witnessed || ctx.signal?.aborted)
-        return block(ctx, "Permission was not granted.");
+      if (confirmed !== true || signal.aborted) return block(ctx, "Permission was not granted.");
     } catch {
       return block(ctx, "Review or confirmation failed.");
     }
@@ -151,12 +162,13 @@ export default function omakase(pi: ExtensionAPI) {
     defaultActive: false,
     async execute(id, { command, timeout }, signal, onUpdate, ctx) {
       const { shellPath, shellCommandPrefix } = pi.getSettings();
-      if (shellPath) throw Error(block(ctx, "Custom Bash shell paths are unsupported.").reason);
       const input = { command: shellCommandPrefix ? `${shellCommandPrefix}\n${command}` : command, timeout };
-      const rejection = await authorize("bash", input, ctx);
+      const sessionSignal = lifetime.signal;
+      const rejection = await authorize("bash", { ...input, shellPath }, ctx, signal);
       if (rejection) throw Error(rejection.reason);
-      if (signal?.aborted) throw Error(block(ctx, "Cancelled.").reason);
-      return createBashToolDefinition(ctx.cwd).execute(id, input, signal, onUpdate, ctx);
+      if (signal?.aborted || ctx.signal?.aborted || sessionSignal.aborted)
+        throw Error(block(ctx, "Cancelled.").reason);
+      return createBashToolDefinition(ctx.cwd, { shellPath }).execute(id, input, signal, onUpdate, ctx);
     },
   });
 
@@ -165,8 +177,13 @@ export default function omakase(pi: ExtensionAPI) {
     try {
       const source = pi.getAllTools().find((tool) => tool.name === toolName)?.sourceInfo;
       if (toolName === "bash" && source?.path === extensionPath) return;
-      if (builtins.has(toolName) && source?.source === "builtin" && source.path === `builtin:${toolName}`) {
+      if (
+        supportsBuiltin(toolName) &&
+        source?.source === "builtin" &&
+        source.path === `builtin:${toolName}`
+      ) {
         const input = action(event, ctx.cwd);
+        if (input === "not_found") return block(ctx, "File not found.");
         if (input) return authorize(toolName, input, ctx);
       }
     } catch {

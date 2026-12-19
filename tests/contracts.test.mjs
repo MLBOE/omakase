@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import { join, resolve } from "node:path";
-import { stub, sandbox, fixture, worker, context, view, verdict, command, envelope } from "./support.mjs";
+import { stub, sandbox, fixture, piFixture, context, view, verdict, command, envelope } from "./support.mjs";
 import { prompts, backend } from "../dist/core/config.js";
 import { review, canInspect } from "../dist/core/review.js";
 import { hash } from "../dist/core/paths.js";
@@ -56,7 +56,7 @@ for (const preset of ["default", "gpt", "claude"]) {
             instructions: [],
             privateDirs: [null, join(s.home, "sessions")],
           },
-          { script: worker },
+          { script: piFixture },
         ),
         "approve\n",
       );
@@ -110,7 +110,7 @@ for (const wire of ["genai", "openai"])
           instructions: [],
           privateDirs: [null, join(s.home, "sessions")],
         },
-        { script: worker },
+        { script: piFixture },
       );
       assert.equal(out, `${c.expect.pi}\n`);
       const pi = context(s.requests.at(c.reply === "partial" ? -2 : -1).body);
@@ -156,7 +156,7 @@ test("invalid config never falls through to a valid legacy backend or leaks", as
       { api_key_env: "MISSING" },
       { provider: "gemini" },
       { prompt: "other" },
-      { endpoint: "http://example.invalid" },
+      { endpoint: "ftp://example.invalid" },
       { endpoint: "https://user:hidden-value@example.invalid" },
       { endpoint: "https://example.invalid/../x" },
       { endpoint: "https://example.invalid?x" },
@@ -230,7 +230,10 @@ test("outer boundary handles missing runtime, malformed, missing, deep and inval
     s.event({ name: "run_command", args: [] }),
     s.event({ name: "write_file", args: {} }),
   ];
-  for (const x of samples) assert.equal(JSON.parse(await s.launch(x)).decision, "force_ask");
+  for (const x of samples) {
+    assert.equal(JSON.parse(await s.launch(x)).decision, "force_ask");
+    assert.equal(s.audit().failure, "invalid_event");
+  }
   assert.equal(JSON.parse(await s.launch(s.event(), { script: orphan })).decision, "force_ask");
   for (const s of ['{"a":0,"\\u0061":2}', '{"x":1e999}', '"\\udfff"']) assert.throws(() => parse(s));
 });
@@ -251,7 +254,7 @@ test("audit failure cannot change denial or exit, command and reason absent from
 });
 test("defer is distinct from approval, truthy bypass values never defer", async (t) => {
   const s = await stub(t);
-  for (const flag of [undefined, false, true, 1, "yes"]) {
+  for (const flag of [undefined, null, false, true, 1, "yes"]) {
     const result = JSON.parse(
       await s.launch(
         s.event({ name: "run_command", args: { CommandLine: "printf inert", BypassSandbox: flag } }),
@@ -423,3 +426,49 @@ for (const wire of ["openai", "genai"])
       assert.equal(s.audit().verdict, null);
     }
   });
+
+test("OpenAI normalizes omitted assistant role and tool type for subsequent turns", async (t) => {
+  const s = await stub(t, "openai");
+  const first = envelope("openai", [view("note")]).choices[0];
+  delete first.message.role;
+  delete first.message.tool_calls[0].type;
+  first.finish_reason = null;
+  s.responses.push({ choices: [first] }, [verdict()]);
+  assert.equal(JSON.parse(await s.launch(s.event())).decision, "auto_approve");
+  const messages = s.requests[1].body.messages;
+  assert.equal(messages[2].role, "assistant");
+  assert.equal(messages[2].tool_calls[0].type, "function");
+  assert.match(messages[3].content, /blue/);
+  for (const finish_reason of ["length", "content_filter", "refusal"]) {
+    const reply = envelope("openai", [verdict()]);
+    reply.choices[0].finish_reason = finish_reason;
+    s.responses.push(reply);
+    assert.equal(JSON.parse(await s.launch(s.event())).decision, "force_ask");
+    assert.equal(s.audit().verdict, null);
+  }
+  const refusal = envelope("openai", [verdict()]);
+  refusal.choices[0].message.refusal = "declined";
+  s.responses.push(refusal);
+  assert.equal(JSON.parse(await s.launch(s.event())).decision, "force_ask");
+  assert.equal(s.audit().verdict, null);
+});
+
+test("agy ignores blank path entries and records to a linked directory and existing 0640 log", async (t) => {
+  const s = await stub(t);
+  const storage = join(s.root, "logs");
+  const linked = join(s.root, "linked");
+  fs.mkdirSync(storage);
+  fs.symlinkSync(storage, linked);
+  const log = join(linked, "examined");
+  fs.writeFileSync(log, "");
+  fs.chmodSync(log, 0o640);
+  const result = await s.launch(s.event(command, { cwd: "", workspacePaths: ["", s.work, ""] }), {
+    env: { AGY_APPROVE_LOG: log },
+  });
+  assert.equal(JSON.parse(result).decision, "auto_approve");
+  assert.equal(s.requests.length, 1);
+  assert.equal(context(s.requests[0].body).cwd, s.work);
+  assert.deepEqual(context(s.requests[0].body).workspaces, [s.work]);
+  assert.equal(JSON.parse(fs.readFileSync(log, "utf8")).decision, "auto_approve");
+  assert.equal(fs.statSync(log).mode & 0o777, 0o640);
+});

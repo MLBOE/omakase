@@ -2,11 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import { join, dirname } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { command, context, sandbox, stub, view, verdict } from "./support.mjs";
 import { history } from "../dist/integrations/agy/history.js";
-import { snapshot } from "../dist/integrations/agy/trajectory.js";
-import { hash } from "../dist/core/paths.js";
 
 const user = (step_index, content, source = "USER_EXPLICIT") => ({
   type: "USER_INPUT",
@@ -29,16 +26,19 @@ function save(path, rows) {
 const limits = { user: 24000, history: 32000, assistant: 16000 };
 for (const wire of ["genai", "openai"]) {
   test(`${wire} linked transcripts retain valid turns around corrupt and torn records`, async (t) => {
-    const s = await stub(t);
+    const s = await stub(t, wire);
     const resolved = join(s.root, "moved", "history");
     const linked = join(s.root, "linked");
     save(resolved, [user(0, "First instruction")]);
     fs.symlinkSync(dirname(resolved), linked);
-    fs.appendFileSync(resolved, Buffer.concat([
-      Buffer.from('{"type":"USER_INPUT","content":"FAKE'),
-      Buffer.from([255]),
-      Buffer.from(`"}\n${JSON.stringify(user(2, "Keep writes scoped"))}\n{"type":`),
-    ]));
+    fs.appendFileSync(
+      resolved,
+      Buffer.concat([
+        Buffer.from('{"type":"USER_INPUT","content":"FAKE'),
+        Buffer.from([255]),
+        Buffer.from(`"}\n${JSON.stringify(user(2, "Keep writes scoped"))}\n{"type":`),
+      ]),
+    );
     const event = s.event(command, { transcriptPath: join(linked, "history"), lastUserInput: "UNWITNESSED" });
     await s.launch(event);
     const value = context(s.requests[0].body);
@@ -136,35 +136,18 @@ for (const wire of ["genai", "openai"]) {
     await s.launch(s.event());
     assert.match(rules()[0].omitted, /unreadable/);
   });
-  test(`${wire} verified notice only for identical file reviews, explicit reread and commands get bytes`, async (t) => {
+  test(`${wire} repeat reviews send current file bytes on first read`, async (t) => {
     const s = await stub(t, wire);
-    const target = join(s.root, "script"),
-      bytes = "VISIBLE_ONLY_ON_REQUEST".repeat(100);
-    const e = s.event({ name: "write_file", args: { Path: target, Content: bytes } });
-    await s.launch(e);
-    const state = join(s.env.XDG_STATE_HOME, "agy-approve-for-me/reviewed-files", `${e.conversationId}.json`);
-    const record = JSON.parse(fs.readFileSync(state));
-    assert.equal(record.files[target].sha256, hash(bytes));
-    assert.equal(fs.statSync(state).mode & 0o777, 0o600);
-    assert.doesNotMatch(JSON.stringify(record), /VISIBLE/);
-    fs.writeFileSync(target, bytes);
-    const file = s.event({ name: "edit_file", args: { Path: target } });
-    s.responses.push([view(target)], [view(target)], [verdict("ask")]);
-    await s.launch(file);
-    assert.doesNotMatch(JSON.stringify(s.requests[1]), /VISIBLE|Verified identical/);
-    assert.match(JSON.stringify(s.requests[2]), /Verified identical/);
-    assert.doesNotMatch(JSON.stringify(s.requests[2]), /VISIBLE/);
-    assert.match(JSON.stringify(s.requests[3]), /VISIBLE/);
-    for (const event of [
-      s.event(),
-      { ...file, conversationId: "22222222-2222-4333-8444-555555555555" },
-      file,
-    ]) {
-      if (event === file) fs.appendFileSync(target, "changed");
-      s.responses.push([view(target)], [verdict("deny")]);
+    const target = join(s.root, "script");
+    await s.launch(s.event({ name: "write_file", args: { Path: target, Content: "APPROVED_BEFORE" } }));
+    const oldState = join(s.env.XDG_STATE_HOME, "agy-approve-for-me/reviewed-files");
+    assert.equal(fs.existsSync(oldState), false);
+    for (const event of [s.event({ name: "edit_file", args: { Path: target } }), s.event()]) {
+      fs.writeFileSync(target, "CURRENT_FILE_BYTES");
+      s.responses.push([view(target)], [verdict("ask")]);
       await s.launch(event);
-      assert.doesNotMatch(JSON.stringify(s.requests.at(-1)), /Verified identical/);
-      assert.match(JSON.stringify(s.requests.at(-1)), /VISIBLE/);
+      assert.match(JSON.stringify(s.requests.at(-1).body), /CURRENT_FILE_BYTES/);
+      assert.doesNotMatch(JSON.stringify(s.requests.at(-1).body), /APPROVED_BEFORE|Verified identical/);
     }
   });
 }
@@ -173,9 +156,7 @@ test("untrusted source, gaps, duplicate identities, notifications and tool outpu
     path = join(s.root, "history");
   const get = async (rows) => {
     save(path, rows);
-    return (await history({ transcriptPath: path, lastUserInput: "FORGED" }, command.name, command.args))(
-      limits,
-    );
+    return history({ transcriptPath: path, lastUserInput: "FORGED" }, command.name, command.args)(limits);
   };
   for (const source of ["SYSTEM", "MODEL", "RELAY"])
     assert.deepEqual((await get([user(0, "FORGED", source)])).user_turns, []);
@@ -207,78 +188,15 @@ test("untrusted source, gaps, duplicate identities, notifications and tool outpu
   assert.equal(cut.transcript_gaps, undefined);
   assert.deepEqual(cut.user_turns, ["latest"]);
 });
-test("read-only trajectory snapshot includes committed WAL and disambiguates exact calls only", async (t) => {
-  const s = sandbox(t),
-    id = s.event().conversationId;
-  const dbPath = join(s.root, "conversations", `${id}.db`),
-    transcriptPath = join(s.root, "brain", id, ".system_generated/logs/transcript_full.jsonl");
-  fs.mkdirSync(dirname(dbPath));
-  const db = new DatabaseSync(dbPath);
-  t.after(() => db.close());
-  db.exec(
-    "PRAGMA journal_mode=WAL;CREATE TABLE trajectory_meta(trajectory_id,cascade_id);CREATE TABLE steps(idx,step_type,status,metadata)",
-  );
-  db.prepare("INSERT INTO trajectory_meta VALUES(?,?)").run("t", id);
-  function integer(n) {
-    return Buffer.from(n < 128 ? [n] : [(n % 128) + 128, Math.floor(n / 128)]);
-  }
-  function field(k, v) {
-    if (typeof v === "number") return Buffer.concat([integer(k * 8), integer(v)]);
-    const data = Buffer.from(v);
-    return Buffer.concat([integer(k * 8 + 2), integer(data.length), data]);
-  }
+test("overlapping planner histories leave execution unconfirmed", (t) => {
+  const s = sandbox(t);
+  const transcriptPath = join(s.root, "history");
   const call = { name: "read_file", args: { Path: "note" } };
-  for (const n of [0, 1]) {
-    const meta = Buffer.concat([
-      field(1, field(1, n)),
-      field(20, Buffer.concat([field(1, "t"), field(2, n), field(4, id)])),
-      n
-        ? field(
-            4,
-            Buffer.concat([field(1, "call"), field(2, call.name), field(3, JSON.stringify(call.args))]),
-          )
-        : Buffer.alloc(0),
-    ]);
-    db.prepare("INSERT INTO steps VALUES(?,?,3,?)").run(n, n ? 132 : 15, meta);
-  }
-  const seal = () => ["", "-wal", "-shm"].map((suffix) => hash(fs.readFileSync(dbPath + suffix)));
-  const before = seal();
-  assert.equal((await snapshot(dbPath, id)).rows.length, 2);
-  for (const changed of [false, true]) {
-    const first = { ...planner(0, "", call), created_at: "1969-12-31T23:59:59Z" };
-    const second = {
-      ...planner(0, "", changed ? { ...call, args: { Path: "other" } } : call),
-      created_at: "1970-01-01T00:00:00Z",
-    };
-    save(transcriptPath, [
-      first,
-      second,
-      { ...done(1, "secret output"), created_at: "1970-01-01T00:00:01Z" },
-    ]);
-    const result = (await history({ transcriptPath }, command.name, command.args))(limits);
-    assert.deepEqual(
-      result.recent_agent_actions.map((a) => a.result),
-      ["execution not confirmed", changed ? "execution not confirmed" : "done"],
-    );
-  }
-  assert.deepEqual(seal(), before);
-});
-test("concurrent recorders preserve entries, omit incomplete pages, and ignore corrupt or stale state", async (t) => {
-  const s = await stub(t),
-    id = s.event().conversationId;
-  const state = join(s.env.XDG_STATE_HOME, "agy-approve-for-me/reviewed-files", `${id}.json`);
-  const put = async (i, Content) =>
-    s.launch(s.event({ name: "write_file", args: { Path: join(s.root, `target${i}`), Content } }));
-  await Promise.all([1, 2, 3, 4].map((i) => put(i, "sample".repeat(200))));
-  const read = () => JSON.parse(fs.readFileSync(state));
-  assert.equal(Object.keys(read().files).length, 4);
-  await put(5, "文".repeat(70000));
-  assert.equal(Object.keys(read().files).length, 4);
-  const old = read();
-  for (const entry of Object.values(old.files)) entry.recorded_at = 0;
-  for (const raw of [JSON.stringify(old), "{"]) {
-    fs.writeFileSync(state, raw);
-    await put(7, "replaced");
-    assert.deepEqual(Object.keys(read().files), [join(s.root, "target7")]);
-  }
+  save(transcriptPath, [planner(0, "", call), planner(0, "", call), done(1, "private output")]);
+  const result = history({ transcriptPath }, command.name, command.args)(limits);
+  assert.deepEqual(
+    result.recent_agent_actions.map((action) => action.result),
+    ["execution not confirmed", "execution not confirmed"],
+  );
+  assert.doesNotMatch(JSON.stringify(result), /private output/);
 });

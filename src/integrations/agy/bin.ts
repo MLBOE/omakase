@@ -8,7 +8,8 @@ if (process.argv.length === 3 && process.argv[2] === "--check-config") {
   try {
     const { settings } = await import("../../settings.js");
     const { ConfigError, prompts } = await import("../../core/config.js");
-    explain = (error) => error instanceof ConfigError ? error.message : "Reviewer configuration or prompt assets unavailable.";
+    explain = (error) =>
+      error instanceof ConfigError ? error.message : "Reviewer configuration or prompt assets unavailable.";
     const b = settings();
     prompts(b.preset);
     console.log(`Reviewer settings loaded (${b.wire}, ${b.preset}). No request sent.`);

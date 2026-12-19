@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
@@ -163,12 +163,17 @@ test("Bash runs the same prefixed command the reviewer saw", async () => {
     assert.equal(approved?.isError, false);
     assert.equal(approved.result.content[0].text, "reviewedbody");
 
-    onReview = undefined;
-    settingsManager.setShellPath("/unused-shell");
-    const unsupported = await run();
-    assert.equal(unsupported?.isError, true);
-    assert.match(unsupported.result.content[0].text, /Custom Bash shell paths/);
-    assert.equal(requests.length, 0);
+    const shell = resolve(cwd, "fixture-shell");
+    writeFileSync(shell, '#!/bin/sh\nprintf "fixture-shell|"\nexec /bin/bash "$@"\n');
+    chmodSync(shell, 0o700);
+    settingsManager.setShellPath(shell);
+    onReview = () => settingsManager.setShellPath(resolve(cwd, "missing-shell"));
+    const custom = await run();
+    assert.equal(requests.length, 1);
+    assert.equal(context().action.args.shellPath, shell);
+    assert.equal(context().action.args.CommandLine, "printf later\nprintf body");
+    assert.equal(custom?.isError, false);
+    assert.equal(custom.result.content[0].text, "fixture-shell|laterbody");
   } finally {
     onReview = undefined;
     other.dispose();
@@ -242,6 +247,34 @@ test("confirmation must be true, no UI override on denial or backend failure", a
   process.env.OMAKASE_API_KEY = "synthetic";
   assert.equal(prompts, 5);
   session.extensionRunner.setUIContext(undefined);
+});
+
+test("long file ask shows a bounded preview and waits for fresh affirmative confirmation", async () => {
+  const content = `begin ${"文".repeat(352000)} end`;
+  const path = "preview-write";
+  const target = resolve(cwd, path);
+  const seen = [];
+  for (const answer of [false, true]) {
+    const result = await isolated("write", { path, content }, "ask", "Write this fixture.", {
+      confirm: async (_title, message, options) => {
+        seen.push(message);
+        assert.equal(existsSync(target), false);
+        assert.equal(options.signal.aborted, false);
+        return answer;
+      },
+    });
+    assert.equal(result.isError, !answer);
+  }
+  assert.equal(readFileSync(target, "utf8"), content);
+  assert.equal(seen.length, 2);
+  for (const message of seen) {
+    assert.match(message, /Synthetic verdict/);
+    assert.match(message, /Preview shortened/);
+    assert.match(message, /preview-write/);
+    assert.match(message, /begin/);
+    assert.match(message, /end/);
+    assert.ok(Array.from(message).length <= 4096);
+  }
 });
 
 test("session files withheld from inspection and oversize input stopped locally", async () => {
@@ -364,7 +397,7 @@ test("CLI print blocks on stderr and RPC needs a confirmed extension UI response
     if (confirmed) assert.equal(readFileSync(output, "utf8"), "ok");
   }
 });
-async function isolated(tool, args, verdict, prompt = "Perform this synthetic call.") {
+async function isolated(tool, args, verdict, prompt = "Perform this synthetic call.", ui) {
   const { session: one, extensionsResult } = await createAgentSession({
     cwd,
     modelRuntime,
@@ -376,6 +409,7 @@ async function isolated(tool, args, verdict, prompt = "Perform this synthetic ca
   try {
     assert.deepEqual(extensionsResult.errors, []);
     await one.bindExtensions({});
+    if (ui) one.extensionRunner.setUIContext(ui, "rpc");
     decision = verdict;
     requests.length = 0;
     let result;
@@ -411,10 +445,12 @@ test("cwd, missing read, file URLs, aliases and multiple print-only operations",
     false,
   );
   assert.equal(context().action.args.Path, resolve(cwd, "note"));
-  assert.equal((await isolated("read", { path: "missing-file" }, "approve")).isError, true);
+  const missing = await isolated("read", { path: "missing-file" }, "approve");
+  assert.equal(missing.isError, true);
+  assert.match(missing.result.content[0].text, /File not found/);
   assert.equal(requests.length, 0);
 });
-test("unbound SDK session cannot run a proposal", async () => {
+test("SDK session without an explicit UI binding can review and run a proposal", async () => {
   const { session: other } = await createAgentSession({
     cwd,
     modelRuntime,
@@ -427,7 +463,7 @@ test("unbound SDK session cannot run a proposal", async () => {
     decision = "approve";
     requests.length = 0;
     faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("write", { path: "unbound", content: "no" })),
+      fauxAssistantMessage(fauxToolCall("write", { path: "unbound", content: "approved" })),
       fauxAssistantMessage("done"),
     ]);
     let error;
@@ -435,14 +471,14 @@ test("unbound SDK session cannot run a proposal", async () => {
       if (e.type === "tool_execution_end") error = e.isError;
     });
     await other.prompt("Create the fixture.");
-    assert.equal(error, true);
-    assert.equal(requests.length, 0);
-    assert.equal(existsSync(resolve(cwd, "unbound")), false);
+    assert.equal(error, false);
+    assert.equal(requests.length, 1);
+    assert.equal(readFileSync(resolve(cwd, "unbound"), "utf8"), "approved");
   } finally {
     other.dispose();
   }
 });
-test("stalled reviewer fails closed before child watchdog", { timeout: 56000 }, async () => {
+test("stalled in-process reviewer fails closed at its deadline", { timeout: 56000 }, async () => {
   const start = performance.now();
   const result = await isolated("write", { path: "late", content: "late" }, "timeout");
   assert.match(result.result.content[0].text, /unavailable/);
@@ -490,6 +526,42 @@ test("abort during review does not execute the tool", async () => {
     onReview = undefined;
     one.dispose();
   }
+});
+
+test("a late affirmative answer after cancellation cannot write", async (t) => {
+  const { session: other } = await createAgentSession({
+    cwd,
+    modelRuntime,
+    model: faux.getModel(),
+    resourceLoader: await loadExtension(),
+    sessionManager: SessionManager.inMemory(cwd),
+    tools: ["write"],
+  });
+  t.after(() => other.dispose());
+  await other.bindExtensions({});
+  let asked = false;
+  let cancelled = false;
+  other.extensionRunner.setUIContext(
+    {
+      confirm: async (_title, _proposal, options) => {
+        asked = true;
+        void other.abort();
+        await new Promise(setImmediate);
+        cancelled = options.signal.aborted;
+        return true;
+      },
+    },
+    "rpc",
+  );
+  decision = "ask";
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("write", { path: "cancelled-confirmation", content: "inert" })),
+    fauxAssistantMessage("done"),
+  ]);
+  await other.prompt("Create the scratch fixture.");
+  assert.equal(asked, true);
+  assert.equal(cancelled, true);
+  assert.equal(existsSync(resolve(cwd, "cancelled-confirmation")), false);
 });
 
 test("interactive Pi requires a fresh answer in the terminal", async () => {

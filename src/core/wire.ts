@@ -2,7 +2,6 @@ import * as http from "node:http";
 import * as https from "node:https";
 import type { Backend } from "./config.js";
 import { type Fields, check, object, parse, utf8 } from "./types.js";
-import { textFile } from "./paths.js";
 import { tools } from "./tools.js";
 export interface Call {
   name: string;
@@ -48,22 +47,26 @@ export function decode(wire: Backend["wire"], raw: unknown): Reply {
   const choices = ai ? raw.choices : raw.candidates;
   check(Array.isArray(choices) && choices.length === 1 && object(choices[0]));
   const choice: Fields = choices[0],
-    message = ai ? choice.message : choice.content;
-  check(object(message) && message.role === (ai ? "assistant" : "model"));
+    incoming = ai ? choice.message : choice.content;
+  check(object(incoming));
+  const message = { ...incoming };
   const calls: Call[] = [],
     ids = new Set<string>();
   let empty = false;
   if (ai) {
     check(
       !message.refusal &&
-        [undefined, "stop", "tool_calls"].includes(choice.finish_reason as string | undefined),
+        (message.role === undefined || message.role === "assistant") &&
+        (choice.finish_reason == null ||
+          (typeof choice.finish_reason === "string" &&
+            !["length", "content_filter", "refusal"].includes(choice.finish_reason))),
     );
     const list = message.tool_calls ?? [];
     check(Array.isArray(list));
     for (const c of list) {
       check(
         object(c) &&
-          c.type === "function" &&
+          (c.type === undefined || c.type === "function") &&
           typeof c.id === "string" &&
           c.id &&
           !ids.has(c.id) &&
@@ -76,6 +79,8 @@ export function decode(wire: Backend["wire"], raw: unknown): Reply {
       check(object(args));
       calls.push({ id: c.id, name: c.function.name, args });
     }
+    message.role = "assistant";
+    if (list.length) message.tool_calls = list.map((call) => ({ ...call, type: "function" }));
     empty =
       !list.length &&
       choice.finish_reason === "stop" &&
@@ -83,7 +88,8 @@ export function decode(wire: Backend["wire"], raw: unknown): Reply {
       Object.keys(message).every((k) => ["role", "content", "tool_calls", "refusal"].includes(k));
   } else {
     check(
-      (choice.finishReason === undefined || choice.finishReason === "STOP") &&
+      message.role === "model" &&
+        (choice.finishReason === undefined || choice.finishReason === "STOP") &&
         !(object(raw.promptFeedback) && raw.promptFeedback.blockReason),
     );
     check(Array.isArray(message.parts));
@@ -127,16 +133,20 @@ export function send(
   b: Backend,
   body: string,
   signal: AbortSignal,
+  timeout: number,
 ): Promise<{ status: number; data: Buffer }> {
-  return new Promise((resolve, reject) => {
-    const post = b.url.startsWith("https:") ? https.request : http.request;
+  const transport = b.url.startsWith("https:") ? https : http;
+  const agent = new transport.Agent({ proxyEnv: process.env });
+  return new Promise<{ status: number; data: Buffer }>((resolve, reject) => {
+    const post = transport.request;
     const req = post(
       b.url,
       {
         method: "POST",
         signal,
-        agent: false,
-        ca: b.ca ? textFile(b.ca, 4 * 1024 * 1024) : undefined,
+        agent,
+        timeout,
+        ca: b.ca,
         headers: {
           ...b.headers,
           "Content-Type": "application/json",
@@ -157,7 +167,7 @@ export function send(
     );
     req.on("error", reject);
     req.end(body);
-  });
+  }).finally(() => agent.destroy());
 }
 export function response(data: Buffer) {
   return parse(utf8(data));

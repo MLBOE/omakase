@@ -11,7 +11,7 @@ import {
   bytes,
 } from "./types.js";
 import { encode, payload, send, decode, exchange, response } from "./wire.js";
-import { page, inspect, incomplete, inspectionError } from "./inspection.js";
+import { page, inspect, inspectionError } from "./inspection.js";
 const maxRequest = 192 * 1024,
   totalRequests = 512 * 1024,
   maxInspection = 128 * 1024;
@@ -81,20 +81,22 @@ export const receipt = (): Receipt => ({
   calls: 0,
   inspectionBytes: 0,
   requestBytes: 0,
-  incomplete: [],
 });
 /** One absolute monotonic deadline across setup, retries and all model turns.
- * Callers additionally bound the whole child process, including synchronous I/O. */
+ * Callers may cancel pending I/O when the host invocation ends. */
 export async function review(
   req: ReviewRequest,
   resolve: () => Backend,
   deadline = performance.now() + 45000,
+  signal?: AbortSignal,
 ): Promise<Outcome> {
   const r = receipt();
   let phase: Failure = "config";
   const remaining = () => deadline - performance.now();
-  const abort = AbortSignal.timeout(Math.max(1, Math.ceil(remaining())));
+  const timer = AbortSignal.timeout(Math.max(1, Math.ceil(remaining())));
+  const abort = signal ? AbortSignal.any([signal, timer]) : timer;
   try {
+    abort.throwIfAborted();
     const b = resolve(),
       p = prompts(b.preset);
     r.promptDigest = p.promptDigest;
@@ -116,6 +118,7 @@ export async function review(
       for (let attempt = 0; attempt < 2; attempt++) {
         phase = "budget";
         check(remaining() > 0);
+        abort.throwIfAborted();
         if (
           !final &&
           !canInspect(
@@ -136,7 +139,7 @@ export async function review(
         phase = "transport";
         let status = 0;
         try {
-          const result = await send(b, body, abort);
+          const result = await send(b, body, abort, Math.max(1, Math.ceil(remaining())));
           status = result.status;
           r.httpStatus = status;
           if (status >= 200 && status < 300) {
@@ -156,6 +159,7 @@ export async function review(
         await pause(1000, undefined, { signal: abort });
       }
       check(data && remaining() > 0);
+      abort.throwIfAborted();
       phase = "invalid";
       const reply = decode(b.wire, response(data)),
         { calls } = reply;
@@ -181,9 +185,9 @@ export async function review(
             (!file_read_error || decision === "ask"),
         );
         check(remaining() > 0);
+        abort.throwIfAborted();
         return {
           ...r,
-          incomplete: incomplete(proposed),
           kind: "verdict",
           decision,
           reason,
@@ -217,7 +221,7 @@ export async function review(
         Math.min(maxRequest, totalRequests - r.requestBytes) - base - reserve,
       );
       check(room > 0);
-      const builders: ((n: number) => { result: Fields; commit?: () => void })[] = calls.map((call) => {
+      const builders: ((n: number) => { result: Fields })[] = calls.map((call) => {
         if (call.name === "submit_verdict") return () => ({ result: { error: p.mixed } });
         try {
           return inspect(req, cwd, proposed, call);
@@ -245,7 +249,6 @@ export async function review(
         }
         room -= cost(selected.result);
         r.inspectionBytes += bytes(selected.result);
-        selected.commit?.();
       }
       history.push(
         ...exchange(
@@ -259,5 +262,9 @@ export async function review(
     // Record only known configuration codes, never exception text.
     if (phase === "config" && error instanceof ConfigError) r.configCode = error.setupCode;
   }
-  return { ...r, kind: "failure", failure: remaining() <= 0 || abort.aborted ? "deadline" : phase };
+  return {
+    ...r,
+    kind: "failure",
+    failure: signal?.aborted ? "cancelled" : remaining() <= 0 || timer.aborted ? "deadline" : phase,
+  };
 }
