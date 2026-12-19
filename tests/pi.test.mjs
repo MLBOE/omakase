@@ -15,6 +15,7 @@ import {
     getAgentDir,
     ModelRuntime,
     SessionManager,
+    SettingsManager,
     VERSION,
 } from "@earendil-works/pi-coding-agent";
 
@@ -30,10 +31,12 @@ writeFileSync(transcript, "PRIVATE_SESSION");
 const requests = [];
 let decision = "approve";
 let inspect;
+let onReview;
 const server = createServer(async (req, res) => {
     let data = "";
     for await (const chunk of req) data += chunk;
     requests.push(JSON.parse(data));
+    onReview?.();
     const fn = inspect
         ? { name: "view_file", args: { Path: inspect } }
         : {
@@ -57,10 +60,11 @@ const modelRuntime = await ModelRuntime.create({ refreshOnCreate: false, allowMo
 const faux = fauxProvider();
 modelRuntime.registerNativeProvider(faux.provider);
 const path = resolve(import.meta.dirname, "../omakase.ts");
-async function loadExtension() {
+async function loadExtension(settingsManager) {
     const loader = new DefaultResourceLoader({
         cwd,
         agentDir: getAgentDir(),
+        settingsManager,
         additionalExtensionPaths: [path],
     });
     await loader.reload();
@@ -115,6 +119,53 @@ test("real bash preflight and active live input only", async () => {
         await call("ls", {}, "approve", source);
         assert.deepEqual(context().user_turns, ["Review this synthetic call."]);
         assert.doesNotMatch(JSON.stringify(requests), /ABANDONED|UNVERIFIED|INJECTED|approved/);
+    }
+});
+
+test("Bash runs the same prefixed command the reviewer saw", async () => {
+    const settingsManager = SettingsManager.inMemory({ shellCommandPrefix: "printf initial" });
+    const { session: other } = await createAgentSession({
+        cwd,
+        modelRuntime,
+        model: faux.getModel(),
+        resourceLoader: await loadExtension(settingsManager),
+        sessionManager: SessionManager.inMemory(cwd),
+        settingsManager,
+        tools: ["bash"],
+    });
+    try {
+        await other.bindExtensions({});
+        let result;
+        other.subscribe((event) => {
+            if (event.type === "tool_execution_end") result = event;
+        });
+        async function run() {
+            result = undefined;
+            requests.length = 0;
+            decision = "approve";
+            faux.setResponses([
+                fauxAssistantMessage(fauxToolCall("bash", { command: "printf body" })),
+                fauxAssistantMessage("done"),
+            ]);
+            await other.prompt("Run the print-only command.");
+            return result;
+        }
+        settingsManager.setShellCommandPrefix("printf reviewed");
+        onReview = () => settingsManager.setShellCommandPrefix("printf later");
+        const approved = await run();
+        assert.equal(context().action.args.CommandLine, "printf reviewed\nprintf body");
+        assert.equal(approved?.isError, false);
+        assert.equal(approved.result.content[0].text, "reviewedbody");
+
+        onReview = undefined;
+        settingsManager.setShellPath("/unused-shell");
+        const unsupported = await run();
+        assert.equal(unsupported?.isError, true);
+        assert.match(unsupported.result.content[0].text, /Custom Bash shell paths/);
+        assert.equal(requests.length, 0);
+    } finally {
+        onReview = undefined;
+        other.dispose();
     }
 });
 
@@ -222,6 +273,7 @@ test("custom tools and overrides cannot borrow built-in permissions", async () =
         });
         try {
             await other.bindExtensions({});
+            if (name !== "bash") assert.ok(!other.getActiveToolNames().includes("bash"));
             let error;
             other.subscribe((e) => {
                 if (e.type === "tool_execution_end") error = e.result.content[0]?.text;

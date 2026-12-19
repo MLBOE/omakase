@@ -5,14 +5,16 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-    getAgentDir,
+    createBashToolDefinition,
     type ExtensionAPI,
     type ExtensionContext,
+    getAgentDir,
     type ToolCallEvent,
 } from "@earendil-works/pi-coding-agent";
 
+const extensionPath = fileURLToPath(import.meta.url);
 const hook = fileURLToPath(new URL("./agy_approve_for_me.py", import.meta.url));
-const builtins = new Set(["bash", "powershell", "read", "write", "edit", "grep", "find", "ls"]);
+const builtins = new Set(["powershell", "read", "write", "edit", "grep", "find", "ls"]);
 
 function review(data: string, signal?: AbortSignal): Promise<string> {
     if (Buffer.byteLength(data) > 1024 * 1024) throw Error("oversized review");
@@ -30,16 +32,9 @@ function review(data: string, signal?: AbortSignal): Promise<string> {
 
 // Pi resolves relative paths lexically, strips one @, expands ~/ and accepts file URLs.
 // Don't let Python's different symlink/.. and ~user rules select the review target.
-function action(pi: ExtensionAPI, event: ToolCallEvent, cwd: string) {
+function action(event: ToolCallEvent, cwd: string) {
     const { toolName: tool, input } = event;
-    const source = pi.getAllTools().find((t) => t.name === tool)?.sourceInfo;
-    if (!builtins.has(tool) || source?.source !== "builtin" || source.path !== `builtin:${tool}`) return;
-    if (tool === "bash" || tool === "powershell") {
-        const settings = pi.getSettings();
-        if (tool === "bash" && settings.shellPath) return;
-        const prefix = tool === "bash" && settings.shellCommandPrefix;
-        return { ...input, command: prefix ? `${prefix}\n${input.command}` : input.command };
-    }
+    if (tool === "powershell") return input;
     if ("Path" in input || "toolSummary" in input) return;
     const rawPath = "path" in input ? input.path : undefined;
     if (rawPath !== undefined && typeof rawPath !== "string") return;
@@ -92,10 +87,8 @@ export default function omakase(pi: ExtensionAPI) {
         pending = undefined;
     });
 
-    pi.on("tool_call", async (event, ctx) => {
+    async function authorize(tool: string, input: Record<string, unknown>, ctx: ExtensionContext) {
         try {
-            const input = action(pi, event, ctx.cwd);
-            if (!input) return block(ctx, "Unsupported tool, override, shell or ambiguous path.");
             const turns: string[] = [];
             let omitted = false;
             let remaining = 48000;
@@ -110,7 +103,7 @@ export default function omakase(pi: ExtensionAPI) {
                 remaining -= text.length;
                 turns.unshift(text);
             }
-            const proposal = { tool: event.toolName, input, cwd: ctx.cwd };
+            const proposal = { tool, input, cwd: ctx.cwd };
             const result = await review(
                 JSON.stringify({
                     ...proposal,
@@ -141,5 +134,36 @@ export default function omakase(pi: ExtensionAPI) {
         } catch {
             return block(ctx, "Review or confirmation failed.");
         }
+    }
+
+    // Own Bash execution so the same command, including its prefix, is reviewed and run.
+    // Pi's built-in Bash captures settings when the tool is constructed.
+    const bash = createBashToolDefinition(process.cwd());
+    pi.registerTool({
+        ...bash,
+        defaultActive: false,
+        async execute(id, { command, timeout }, signal, onUpdate, ctx) {
+            const { shellPath, shellCommandPrefix } = pi.getSettings();
+            if (shellPath) throw Error(block(ctx, "Custom Bash shell paths are unsupported.").reason);
+            const input = { command: shellCommandPrefix ? `${shellCommandPrefix}\n${command}` : command, timeout };
+            const rejection = await authorize("bash", input, ctx);
+            if (rejection) throw Error(rejection.reason);
+            return bash.execute(id, input, signal, onUpdate, ctx);
+        },
+    });
+
+    pi.on("tool_call", (event, ctx) => {
+        const { toolName } = event;
+        const source = pi.getAllTools().find((tool) => tool.name === toolName)?.sourceInfo;
+        if (toolName === "bash" && source?.path === extensionPath) return;
+        try {
+            if (builtins.has(toolName) && source?.source === "builtin" && source.path === `builtin:${toolName}`) {
+                const input = action(event, ctx.cwd);
+                if (input) return authorize(toolName, input, ctx);
+            }
+        } catch {
+            return block(ctx, "Review or confirmation failed.");
+        }
+        return block(ctx, "Unsupported tool, override or ambiguous path.");
     });
 }
