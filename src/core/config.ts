@@ -30,7 +30,7 @@ function requireSetting(value: unknown, code: SetupCode): asserts value {
 }
 /** One resolved backend per review. Never serialize credentials into receipts. */
 export interface Backend {
-  wire: "genai" | "openai";
+  wire: "genai" | "openai" | "openai-responses";
   url: string;
   headers: Record<string, string>;
   model: string;
@@ -71,7 +71,10 @@ export function backend(
   requireSetting(typeof key === "string" && key && /^[!-~]+$/.test(key), "api_key");
   requireSetting(/^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}$/.test(model), "model");
   const direct = provider === "gemini";
-  requireSetting(direct || provider === "genai" || provider === "openai", "provider");
+  requireSetting(
+    direct || provider === "genai" || provider === "openai" || provider === "openai-responses",
+    "provider",
+  );
   const root = direct ? "https://generativelanguage.googleapis.com" : base?.replace(/\/$/, "");
   requireSetting(root && (!direct || base === undefined), "endpoint");
   const m =
@@ -88,7 +91,7 @@ export function backend(
       URL.canParse(root),
     "endpoint",
   );
-  const wire = provider === "openai" ? "openai" : "genai";
+  const wire = direct ? "genai" : provider;
   return {
     wire,
     model,
@@ -99,7 +102,9 @@ export function backend(
       root +
       (wire === "openai"
         ? "/v1/chat/completions"
-        : `/v1beta/models/${encodeURIComponent(model)}:generateContent`),
+        : wire === "openai-responses"
+          ? "/v1/responses"
+          : `/v1beta/models/${encodeURIComponent(model)}:generateContent`),
   };
 }
 function readCA(path: string) {

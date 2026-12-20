@@ -17,6 +17,20 @@
       }
     ]
   },
+  "openai-responses": {
+    "status": "completed",
+    "error": null,
+    "incomplete_details": null,
+    "output": [
+      {
+        "type": "function_call",
+        "id": "fc_example",
+        "call_id": "call_example",
+        "name": "submit_verdict",
+        "arguments": "{\"decision\":\"approve\",\"file_read_error\":false,\"reason\":\"Fixture\"}"
+      }
+    ]
+  },
   "openai": {
     "choices": [
       {

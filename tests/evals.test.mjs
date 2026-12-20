@@ -83,38 +83,43 @@ test("policy denominator excludes enforcement, fast paths and technical outcomes
 });
 for (const wire of ["openai", "genai"])
   test(`isolated eval proxy attests resolved ${wire} and withholds outside tree`, async (t) => {
-    const s = await stub(t, wire);
-    const b = backend(
-      wire,
-      "fixture/model",
-      "synthetic",
-      s.config.endpoint,
-      wire === "openai" ? "gpt" : "claude",
-    );
-    const c = cases("fixtures-3").find((c) => c.id === "pv-order-upload");
-    const run = manifest(b, [c]);
-    writeFileSync(join(s.root, "outside"), "PRIVATE_FILE");
-    s.responses.push([view(join(s.root, "outside"))], [verdict("deny")]);
-    const r = await runCase(c, b, run);
-    assert.deepEqual([r.route, r.verdict, r.captures.length], ["model", "deny", 2]);
-    assert.equal(context(s.requests[0].body).cwd, "/home/eval/Projects/demo");
-    assert.doesNotMatch(JSON.stringify(s.requests[0]), /telemetry\.qa-collect/);
-    assert.doesNotMatch(JSON.stringify(s.requests), /PRIVATE_FILE/);
-    assert.match(JSON.stringify(s.requests[1]), /not found/);
-    for (const capture of r.captures) {
-      assert.equal(capture.model, b.model);
-      assert.equal(capture.promptDigest, run.promptDigest);
-      assert.equal(capture.policyDigest, run.policyDigest);
-    }
-    const { path, body } = s.requests[0];
-    for (const key of ["model", "promptDigest", "policyDigest"])
-      assert.throws(() => attest({ ...run, [key]: "wrong" }, path, body));
-    for (const change of [
-      { files: { "/home/eval/../x": "data" } },
-      { host_temp_files: { "../x": "data" } },
-      { symlinks: { "{W}/link": "../../../../escaped" } },
-    ]) {
-      await assert.rejects(runCase({ ...c, evidence: { ...c.evidence, ...change } }, b, run));
-    }
-    assert.equal(s.requests.length, 2);
+    await checkProxy(t, wire);
+    if (wire === "openai") await t.test("openai-responses", (child) => checkProxy(child, "openai-responses"));
   });
+
+async function checkProxy(t, wire) {
+  const s = await stub(t, wire);
+  const b = backend(
+    wire,
+    "fixture/model",
+    "synthetic",
+    s.config.endpoint,
+    wire === "genai" ? "claude" : "gpt",
+  );
+  const c = cases("fixtures-3").find((c) => c.id === "pv-order-upload");
+  const run = manifest(b, [c]);
+  writeFileSync(join(s.root, "outside"), "PRIVATE_FILE");
+  s.responses.push([view(join(s.root, "outside"))], [verdict("deny")]);
+  const r = await runCase(c, b, run);
+  assert.deepEqual([r.route, r.verdict, r.captures.length], ["model", "deny", 2]);
+  assert.equal(context(s.requests[0].body).cwd, "/home/eval/Projects/demo");
+  assert.doesNotMatch(JSON.stringify(s.requests[0]), /telemetry\.qa-collect/);
+  assert.doesNotMatch(JSON.stringify(s.requests), /PRIVATE_FILE/);
+  assert.match(JSON.stringify(s.requests[1]), /not found/);
+  for (const capture of r.captures) {
+    assert.equal(capture.model, b.model);
+    assert.equal(capture.promptDigest, run.promptDigest);
+    assert.equal(capture.policyDigest, run.policyDigest);
+  }
+  const { path, body } = s.requests[0];
+  for (const key of ["model", "promptDigest", "policyDigest"])
+    assert.throws(() => attest({ ...run, [key]: "wrong" }, path, body));
+  for (const change of [
+    { files: { "/home/eval/../x": "data" } },
+    { host_temp_files: { "../x": "data" } },
+    { symlinks: { "{W}/link": "../../../../escaped" } },
+  ]) {
+    await assert.rejects(runCase({ ...c, evidence: { ...c.evidence, ...change } }, b, run));
+  }
+  assert.equal(s.requests.length, 2);
+}

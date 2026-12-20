@@ -162,7 +162,7 @@ test("nested proposed text preserves CRLF, astral characters, offsets and exact 
     }
   }
 });
-for (const wire of ["genai", "openai"])
+for (const wire of ["genai", "openai", "openai-responses"])
   test(`${wire} bounded CJK request and retry lose inspection before running out of bytes`, async (t) => {
     const s = await stub(t, wire);
     fs.writeFileSync(join(s.work, "AGENTS.md"), "字".repeat(24000));

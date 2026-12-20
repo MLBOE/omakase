@@ -23,6 +23,8 @@ package="$prefix/node_modules/@mlboe/omakase"
 
 Create a regular UTF-8 file at `~/.config/omakase/config.json` using [config.example.json](config.example.json) as a template. Replace the example endpoint and model before saving. Set the named key through your secret manager in the environment that starts the host. If you already use a supported gateway environment, a config file is optional and overrides all legacy settings. See [configuration and prompts](docs/configuration.md).
 
+For an OpenAI-compatible gateway, choose `"provider": "openai"` for Chat Completions or `"provider": "openai-responses"` for [stateless Responses](docs/configuration.md#openai-responses). Supply the gateway base URL without `/v1`. Both adapters use the selected protocol.
+
 ```sh
 node "$package/dist/integrations/agy/bin.js" --check-config
 ```

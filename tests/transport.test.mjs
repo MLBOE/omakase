@@ -52,29 +52,31 @@ test("legacy and JSON settings accept loopback, IPv6 and LAN HTTP without connec
   }
 });
 
-test("HTTP proxy env routes a review and NO_PROXY bypasses it", async (t) => {
-  const s = await stub(t);
-  const seen = [];
-  const proxyPort = await listen(
-    t,
-    createServer((req, res) => {
-      seen.push({ url: req.url, auth: req.headers.authorization });
-      req.resume();
-      res.end(JSON.stringify(envelope("genai", [verdict("deny")])));
-    }),
-  );
-  const http_proxy = `http://127.0.0.1:${proxyPort}`;
-  assert.equal(JSON.parse(await s.launch(s.event(), { env: { http_proxy } })).decision, "deny");
-  assert.equal(seen.length, 1);
-  assert.ok(seen[0].url.startsWith(`${s.config.endpoint}/v1beta/`));
-  assert.equal(seen[0].auth, "Bearer synthetic");
-  assert.equal(s.requests.length, 0);
+for (const wire of ["genai", "openai-responses"])
+  test(`${wire} HTTP proxy env routes a review and NO_PROXY bypasses it`, async (t) => {
+    const s = await stub(t, wire);
+    const seen = [];
+    const proxyPort = await listen(
+      t,
+      createServer((req, res) => {
+        seen.push({ url: req.url, auth: req.headers.authorization });
+        req.resume();
+        res.end(JSON.stringify(envelope(wire, [verdict("deny")])));
+      }),
+    );
+    const http_proxy = `http://127.0.0.1:${proxyPort}`;
+    assert.equal(JSON.parse(await s.launch(s.event(), { env: { http_proxy } })).decision, "deny");
+    assert.equal(seen.length, 1);
+    if (wire === "openai-responses") assert.equal(seen[0].url, `${s.config.endpoint}/v1/responses`);
+    else assert.ok(seen[0].url.startsWith(`${s.config.endpoint}/v1beta/`));
+    assert.equal(seen[0].auth, "Bearer synthetic");
+    assert.equal(s.requests.length, 0);
 
-  const output = await s.launch(s.event(), { env: { http_proxy, NO_PROXY: "127.0.0.1" } });
-  assert.equal(JSON.parse(output).decision, "auto_approve");
-  assert.equal(seen.length, 1);
-  assert.equal(s.requests.length, 1);
-});
+    const output = await s.launch(s.event(), { env: { http_proxy, NO_PROXY: "127.0.0.1" } });
+    assert.equal(JSON.parse(output).decision, "auto_approve");
+    assert.equal(seen.length, 1);
+    assert.equal(s.requests.length, 1);
+  });
 
 test("symlinked CA validates offline and HTTPS proxy uses CONNECT without forwarding bearer headers", async (t) => {
   const s = sandbox(t);
@@ -115,7 +117,8 @@ test("symlinked CA validates offline and HTTPS proxy uses CONNECT without forwar
       (req, res) => {
         originRequests.push(req.headers);
         req.resume();
-        res.end(JSON.stringify(envelope("genai", [verdict()])));
+        const wire = req.url === "/v1/responses" ? "openai-responses" : "genai";
+        res.end(JSON.stringify(envelope(wire, [verdict()])));
       },
     ),
   );
@@ -143,21 +146,23 @@ test("symlinked CA validates offline and HTTPS proxy uses CONNECT without forwar
   const endpoint = `https://127.0.0.1:${originPort}`;
   const https_proxy = `http://proxy-fixture:synthetic@127.0.0.1:${proxyPort}`;
   const config = { provider: "genai", endpoint, model: "fixture", api_key_env: "FIXTURE", ca_cert: ca };
-  writeFileSync(s.cfg, JSON.stringify(config));
   const legacy = {
     OMAKASE_CONFIG: undefined,
     AGY_LLM_GATEWAY_URL: endpoint,
     AGY_LLM_GATEWAY_API_KEY: "synthetic",
     AGY_LLM_GATEWAY_CA_CERT: ca,
   };
-  for (const env of [{ https_proxy }, { ...legacy, https_proxy }]) {
+  const providers = ["genai", "openai-responses", "legacy"];
+  for (const provider of providers) {
+    const env = provider === "legacy" ? { ...legacy, https_proxy } : { https_proxy };
+    if (provider !== "legacy") writeFileSync(s.cfg, JSON.stringify({ ...config, provider }));
     const count = originRequests.length;
     assert.match(await s.launch("", { args: ["--check-config"], env }), /No request sent/);
     assert.equal(originRequests.length, count);
     assert.equal(JSON.parse(await s.launch(s.event(), { env })).decision, "auto_approve");
     assert.equal(originRequests.length, count + 1);
   }
-  assert.equal(tunnelRequests.length, 2);
+  assert.equal(tunnelRequests.length, 3);
   for (const record of tunnelRequests) {
     assert.match(record["proxy-authorization"], /^Basic /);
     assert.equal(record.authorization, undefined);
@@ -168,7 +173,9 @@ test("symlinked CA validates offline and HTTPS proxy uses CONNECT without forwar
   }
 
   writeFileSync(cert, "synthetic-invalid-ca");
-  for (const env of [{}, legacy]) {
+  for (const provider of providers) {
+    const env = provider === "legacy" ? legacy : {};
+    if (provider !== "legacy") writeFileSync(s.cfg, JSON.stringify({ ...config, provider }));
     await assert.rejects(s.launch("", { args: ["--check-config"], env }), (error) => {
       assert.equal(error.code, 1);
       assert.match(error.stderr, /CA certificate/);
@@ -176,5 +183,5 @@ test("symlinked CA validates offline and HTTPS proxy uses CONNECT without forwar
       return true;
     });
   }
-  assert.equal(originRequests.length, 2);
+  assert.equal(originRequests.length, 3);
 });

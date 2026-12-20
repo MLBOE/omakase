@@ -105,7 +105,7 @@ export async function review(
     const { history, proposed, cwd } = prepare(req, b, p.system);
     const guide = (text: string) =>
       history.push(
-        b.wire === "openai" ? { role: "user", content: text } : { role: "user", parts: [{ text }] },
+        b.wire === "genai" ? { role: "user", parts: [{ text }] } : { role: "user", content: text },
       );
     let nudged = false,
       empty = false,
@@ -161,7 +161,7 @@ export async function review(
       check(data && remaining() > 0);
       abort.throwIfAborted();
       phase = "invalid";
-      const reply = decode(b.wire, response(data)),
+      const reply = decode(b.wire, response(data), history),
         { calls } = reply;
       estimate = Math.max(estimate, bytes(reply.message));
       if (turn === 1) empty = reply.empty && r.attempts === 1;
@@ -230,7 +230,7 @@ export async function review(
           return () => ({ result });
         }
       });
-      const cost = (result: Fields) => (b.wire === "openai" ? bytes(JSON.stringify(result)) : bytes(result));
+      const cost = (result: Fields) => (b.wire === "genai" ? bytes(result) : bytes(JSON.stringify(result)));
       const pages = builders.map((fn) => fn(96 * 1024));
       // Fit small results first so a listing or short helper doesn't lose its share.
       const order = pages.map((_, i) => i).sort((i, j) => cost(pages[i].result) - cost(pages[j].result));

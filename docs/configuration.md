@@ -6,14 +6,30 @@ Use a UTF-8 JSON object up to 16 KiB with unique keys and string values. Extra f
 
 | Key | Meaning |
 | --- | --- |
-| `provider` | Required. `gemini` uses Google's fixed Gemini API and the `x-goog-api-key` header. `genai` and `openai` use a gateway with Bearer authentication. |
+| `provider` | Required. `gemini` uses Google's fixed Gemini API and the `x-goog-api-key` header. `genai`, `openai` and `openai-responses` use a gateway with Bearer authentication. |
 | `endpoint` | Forbidden for `gemini`, required for gateways. Supply the base before the API suffix using HTTP or HTTPS, a DNS name, IPv4 or a bracketed IPv6 address. Omit userinfo, traversal, escapes, queries and fragments. Reserve HTTP for a trusted loopback or LAN route because the request is unencrypted. |
 | `model` | Required. Start with an ASCII letter or digit. The remaining characters can also include `._:/+-`. Maximum 200 characters. |
 | `api_key_env` | Required environment variable name, using letters, digits and underscores with no leading digit. Its value must be printable nonempty ASCII without spaces. Keep the value out of files and command lines. |
 | `prompt` | Optional. Select `default`, `gpt` or `claude` explicitly. Model names never select a preset. |
 | `ca_cert` | Optional absolute path to a readable PEM certificate or bundle, up to 4 MiB. The resolver follows links and validates the PEM locally. |
 
-GenAI posts to `/v1beta/models/{encoded-model}:generateContent`. OpenAI-compatible Chat Completions posts to `/v1/chat/completions`. The chosen service must support tool calls. Native Anthropic Messages, OpenAI Responses and host account sign-in are unsupported. The local `omakase --check-config` command reports the wire and preset or a short diagnostic that omits configuration values. It does not connect to a service.
+GenAI posts to `/v1beta/models/{encoded-model}:generateContent`. For OpenAI-compatible gateways, `openai` posts to `/v1/chat/completions` and `openai-responses` posts to `/v1/responses`. The chosen service must support tool calls. Native Anthropic Messages and host account sign-in are unsupported. The local `omakase --check-config` command reports the wire and preset or a short diagnostic that omits configuration values. It does not connect to a service.
+
+## OpenAI Responses
+
+Select Responses in the JSON file only. Replace the placeholder endpoint and model, leaving the `/v1/responses` suffix off the endpoint.
+
+```json
+{
+  "provider": "openai-responses",
+  "endpoint": "https://review.example.invalid",
+  "model": "example-review-model",
+  "api_key_env": "OMAKASE_API_KEY",
+  "prompt": "gpt"
+}
+```
+
+The gateway must support [function calling](https://developers.openai.com/api/docs/guides/function-calling?api-mode=responses) with required tool choice, flat function definitions and unique `call_id` values. Omakase sends `store: false` and requests [encrypted reasoning](https://developers.openai.com/api/docs/guides/reasoning). Each follow-up includes the prior output items in order and the inspection results matched by `call_id`. If a reasoning item needs replay, the gateway must return its `encrypted_content`. Replay counts toward the same request limits as the initial evidence. Missing replay data, oversized requests, refusals and incomplete responses cannot authorize a call.
 
 ## Legacy environment
 

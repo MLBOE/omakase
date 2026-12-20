@@ -25,7 +25,7 @@ for (const preset of ["default", "gpt", "claude"]) {
     ])
       assert.ok(p.system.includes(clause));
   });
-  for (const wire of ["genai", "openai"])
+  for (const wire of ["genai", "openai", "openai-responses"])
     test(`config precedence and captured request ${wire} ${preset}`, async (t) => {
       const s = await stub(t, wire, preset);
       fs.mkdirSync(join(s.home, ".config/omakase"), { recursive: true });
@@ -42,7 +42,10 @@ for (const preset of ["default", "gpt", "claude"]) {
       assert.equal(headers.authorization, "Bearer synthetic");
       assert.equal(headers["x-old"], undefined);
       assert.equal(body.model ?? path.split("/")[3].split(":")[0], "fixture-model");
-      assert.equal(hash(body.messages?.[0].content ?? body.systemInstruction.parts[0].text), digests[preset]);
+      assert.equal(
+        hash(body.instructions ?? body.messages?.[0].content ?? body.systemInstruction.parts[0].text),
+        digests[preset],
+      );
       assert.equal(s.audit().promptDigest, digests[preset]);
       assert.equal(s.audit().policyDigest, prompts("default").policyDigest);
       assert.equal(
@@ -65,13 +68,15 @@ for (const preset of ["default", "gpt", "claude"]) {
       assert.equal(pi.body.model, body.model);
       assert.deepEqual(pi.body.tools, body.tools);
       assert.equal(
-        hash(pi.body.messages?.[0].content ?? pi.body.systemInstruction.parts[0].text),
+        hash(
+          pi.body.instructions ?? pi.body.messages?.[0].content ?? pi.body.systemInstruction.parts[0].text,
+        ),
         digests[preset],
       );
       assert.deepEqual(context(pi.body).user_turns, context(body).user_turns);
     });
 }
-for (const wire of ["genai", "openai"])
+for (const wire of ["genai", "openai", "openai-responses"])
   for (const c of fixture("contracts"))
     test(`${wire} adapters ${c.id}`, async (t) => {
       const s = await stub(t, wire);
@@ -264,7 +269,7 @@ test("defer is distinct from approval, truthy bypass values never defer", async 
   }
   assert.equal(s.requests.length, 3);
 });
-for (const wire of ["genai", "openai"]) {
+for (const wire of ["genai", "openai", "openai-responses"]) {
   test(`${wire} retry counts bytes and redirect is refused`, async (t) => {
     const s = await stub(t, wire);
     s.responses.push(503, [verdict("deny")], 302);

@@ -35,12 +35,17 @@ export function manifest(backend, cases) {
   };
 }
 export function attest(manifest, path, q) {
-  const openai = manifest.wire === "openai";
-  const system = openai ? q.messages[0].content : q.systemInstruction.parts[0].text;
-  const model = openai
-    ? q.model
-    : decodeURIComponent(/^\/v1beta\/models\/([^/]+):generateContent$/.exec(path)?.[1] ?? "");
-  check(!openai || path === "/v1/chat/completions");
+  let system, model;
+  if (manifest.wire === "genai") {
+    system = q.systemInstruction.parts[0].text;
+    model = decodeURIComponent(/^\/v1beta\/models\/([^/]+):generateContent$/.exec(path)?.[1] ?? "");
+  } else {
+    const responses = manifest.wire === "openai-responses";
+    check(responses || manifest.wire === "openai");
+    check(path === (responses ? "/v1/responses" : "/v1/chat/completions"));
+    system = responses ? q.instructions : q.messages[0].content;
+    model = q.model;
+  }
   check(model === manifest.model && hash(system) === manifest.promptDigest);
   const policy = fs.readFileSync(join(packageRoot, "prompts/policy.md"), "utf8");
   check(system.includes(policy) && hash(policy) === manifest.policyDigest);

@@ -9,21 +9,30 @@ export interface Call {
   id?: string;
 }
 export interface Reply {
-  message: Fields;
+  /** One assistant message or the ordered output items needed for stateless Responses replay. */
+  message: Fields | Fields[];
   calls: Call[];
   empty: boolean;
 }
-export function encode(b: Backend, system: string, context: Fields) {
+export function encode(b: Backend, system: string, context: Fields): Fields[] {
   const text = JSON.stringify(context);
-  return b.wire === "openai"
-    ? ([
-        { role: "system", content: system },
-        { role: "user", content: text },
-      ] as Fields[])
-    : ([{ role: "user", parts: [{ text }] }] as Fields[]);
+  if (b.wire === "genai") return [{ role: "user", parts: [{ text }] }];
+  const user = { role: "user", content: text };
+  return b.wire === "openai" ? [{ role: "system", content: system }, user] : [user];
 }
 export function payload(b: Backend, system: string, history: Fields[], final: boolean) {
   const offered = final ? tools.slice(-1) : tools;
+  if (b.wire === "openai-responses")
+    return {
+      model: b.model,
+      instructions: system,
+      input: history,
+      store: false,
+      include: ["reasoning.encrypted_content"],
+      // Keep view_file's optional paging parameters optional.
+      tools: offered.map((fn) => ({ type: "function", ...fn, strict: false })),
+      tool_choice: "required",
+    };
   if (b.wire === "openai")
     return {
       model: b.model,
@@ -41,8 +50,76 @@ export function payload(b: Backend, system: string, history: Fields[], final: bo
     toolConfig: { functionCallingConfig: { mode: "ANY", allowedFunctionNames: offered.map((t) => t.name) } },
   };
 }
-export function decode(wire: Backend["wire"], raw: unknown): Reply {
+function decodeResponses(raw: Fields, history: Fields[]): Reply {
+  check(
+    raw.status === "completed" &&
+      raw.error == null &&
+      raw.incomplete_details == null &&
+      raw.refusal == null &&
+      Array.isArray(raw.output),
+  );
+  const message: Fields[] = [],
+    calls: Call[] = [];
+  const ids = new Set(history.filter((item) => item.type === "function_call").map((item) => item.call_id));
+  for (const item of raw.output) {
+    check(
+      object(item) &&
+        (item.status === undefined || item.status === "completed") &&
+        item.error == null &&
+        item.refusal == null,
+    );
+    const { type, id, status } = item;
+    check(id === undefined || (typeof id === "string" && id.trim()));
+    if (type === "function_call") {
+      const { call_id, name, arguments: encoded } = item;
+      check(
+        typeof call_id === "string" &&
+          call_id.trim() &&
+          !ids.has(call_id) &&
+          typeof name === "string" &&
+          name.trim() &&
+          typeof encoded === "string",
+      );
+      ids.add(call_id);
+      const args = parse(encoded);
+      check(object(args));
+      calls.push({ id: call_id, name, args });
+      message.push({ type, id, status, call_id, name, arguments: encoded });
+    } else if (type === "reasoning") {
+      const { encrypted_content, summary = [] } = item;
+      check(Array.isArray(summary) && (encrypted_content == null || typeof encrypted_content === "string"));
+      message.push({
+        type,
+        id,
+        status,
+        encrypted_content,
+        summary: summary.map((part) => {
+          check(object(part) && part.type === "summary_text" && typeof part.text === "string");
+          return { type: part.type, text: part.text };
+        }),
+      });
+    } else {
+      const { role, phase, content } = item;
+      check(type === "message" && role === "assistant" && Array.isArray(content));
+      check(phase == null || phase === "commentary" || phase === "final_answer");
+      message.push({
+        type,
+        id,
+        status,
+        role,
+        phase,
+        content: content.map((part) => {
+          check(object(part) && part.type === "output_text" && typeof part.text === "string");
+          return { type: part.type, text: part.text, annotations: [] };
+        }),
+      });
+    }
+  }
+  return { message, calls, empty: !message.length };
+}
+export function decode(wire: Backend["wire"], raw: unknown, history: Fields[]): Reply {
   check(object(raw));
+  if (wire === "openai-responses") return decodeResponses(raw, history);
   const ai = wire === "openai";
   const choices = ai ? raw.choices : raw.candidates;
   check(Array.isArray(choices) && choices.length === 1 && object(choices[0]));
@@ -113,6 +190,19 @@ export function decode(wire: Backend["wire"], raw: unknown): Reply {
 }
 export function exchange(wire: Backend["wire"], reply: Reply, results: Fields[]): Fields[] {
   const { message, calls } = reply;
+  if (Array.isArray(message)) {
+    for (const item of message)
+      if (item.type === "reasoning")
+        check(typeof item.encrypted_content === "string" && item.encrypted_content.trim());
+    return [
+      ...message,
+      ...results.map((r, i) => ({
+        type: "function_call_output",
+        call_id: calls[i].id,
+        output: JSON.stringify(r),
+      })),
+    ];
+  }
   if (wire === "openai")
     return [
       ...(message.content || calls.length ? [message] : []),

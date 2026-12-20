@@ -16,8 +16,21 @@ export const verdict = (decision = "approve") => ({
   args: { decision, reason: "synthetic", file_read_error: false },
 });
 export const view = (Path) => ({ name: "view_file", args: { Path } });
-export const context = (body) => JSON.parse(body.messages?.[1].content ?? body.contents[0].parts[0].text);
-export function envelope(wire, calls) {
+export const context = (body) =>
+  JSON.parse(body.messages?.[1].content ?? body.input?.[0].content ?? body.contents[0].parts[0].text);
+export function envelope(wire, calls, turn = 1) {
+  if (wire === "openai-responses")
+    return {
+      status: "completed",
+      output: calls.map(({ name, args }, i) => ({
+        type: "function_call",
+        status: "completed",
+        id: `fc_${turn}_${i}`,
+        call_id: `call_${turn}_${i}`,
+        name,
+        arguments: JSON.stringify(args),
+      })),
+    };
   if (wire === "openai")
     return {
       choices: [
@@ -106,7 +119,7 @@ export async function stub(t, wire = "genai", preset = "default") {
       res.end("{}");
       return;
     }
-    if (Array.isArray(reply)) reply = envelope(wire, reply);
+    if (Array.isArray(reply)) reply = envelope(wire, reply, requests.length);
     res.end(typeof reply === "string" ? reply : JSON.stringify(reply));
   });
   server.listen(0, "127.0.0.1");
