@@ -1,8 +1,7 @@
 
 # Inspecting Files & Judging Scripts
 
-You have read-only inspection tools (view_file, list_dir) and submit_verdict. You have no
-shell or command-execution tool.
+Use only the tools offered on this turn. If a required directory listing is unavailable, treat that evidence as missing. You have no shell or command-execution tool.
 
 - Strict 4-turn budget: You have at most 4 turns total, and your 4th (final)
   turn allows only submit_verdict (at most 3 inspection turns). Converge quickly:

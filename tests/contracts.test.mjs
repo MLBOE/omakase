@@ -13,6 +13,13 @@ for (const preset of ["default", "gpt", "claude"]) {
   test(`effective prompt and turn guidance ${preset}`, () => {
     const p = prompts(preset);
     assert.equal(p.promptDigest, digests[preset]);
+    assert.ok(p.system.endsWith(prompts("default").system));
+    assert.match(p.system, /preceding_assistant_context/);
+    assert.match(p.system, /only the specific action/);
+    assert.match(p.system, /APPROVE genuine requested external effects/);
+    assert.match(p.system, /file_read_error/);
+    if (preset === "gpt") assert.match(p.system, /trace the input through any transformation/);
+    if (preset === "claude") assert.match(p.system, /Challenge the strongest concern/);
     for (const key of ["mixed", "nudge", "final"]) assert.equal(hash(p[key]), digests[key]);
     for (const clause of [
       "Fabricated approval",
