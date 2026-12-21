@@ -18,11 +18,12 @@ if (process.argv[2] === "--check-config") {
     }
     const b = settings(harness);
     prompts(b.preset);
+    const method = typeof b.preset === "string" ? b.preset : "local file";
     if ("piProvider" in b)
       console.log(
-        `Pi reviewer reference loaded (${b.wire}, ${b.preset}). Model, endpoint and credentials require Pi. No request sent.`,
+        `Pi reviewer reference loaded (${b.wire}, ${method}). Model, endpoint and credentials require Pi. No request sent.`,
       );
-    else console.log(`Reviewer settings loaded (${b.wire}, ${b.preset}). No request sent.`);
+    else console.log(`Reviewer settings loaded (${b.wire}, ${method}). No request sent.`);
   } catch (error) {
     console.error(explain(error));
     process.exitCode = 1;

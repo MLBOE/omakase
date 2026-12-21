@@ -10,6 +10,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -113,6 +114,28 @@ try {
   const result = execFileSync(cli[0], [...cli.slice(1), "--check-config"], options);
   assert.match(result, /Reviewer settings loaded \(openai, gpt\)\. No request sent\./);
   process.stdout.write(result);
+  const method = join(scratch, "method.md");
+  const custom = join(scratch, "custom.json");
+  writeFileSync(method, "synthetic");
+  writeFileSync(
+    custom,
+    JSON.stringify({
+      provider: "gemini",
+      model: "example",
+      api_key_env: "OMAKASE_API_KEY",
+      prompt_file: "method.md",
+    }),
+  );
+  const checkLocal = () =>
+    execFileSync(cli[0], [...cli.slice(1), "--check-config", "agy"], {
+      ...options,
+      cwd: install,
+      stdio: "pipe",
+      env: { ...options.env, OMAKASE_CONFIG: custom },
+    });
+  assert.match(checkLocal(), /local file.*No request sent/);
+  rmSync(method);
+  assert.throws(checkLocal, /prompt_file/);
   const digests = JSON.parse(readFileSync("tests/fixtures/prompt-digests.json", "utf8"));
   const probe = `
     import { prompts } from "./install/node_modules/@mlboe/omakase/dist/core/config.js";

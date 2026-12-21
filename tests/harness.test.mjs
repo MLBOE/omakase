@@ -101,7 +101,8 @@ test("Pi binds the exact reviewer model to its effective API base and ignores la
     else process.env.OMAKASE_CONFIG = saved;
   });
   process.env.OMAKASE_CONFIG = modelServer.cfg;
-  save(modelServer.cfg, reference);
+  writeFileSync(join(modelServer.root, "method.md"), "synthetic-method");
+  save(modelServer.cfg, { ...reference, prompt_file: "method.md" });
   const model = {
     provider: reference.pi_provider,
     id: reference.model,
@@ -129,6 +130,7 @@ test("Pi binds the exact reviewer model to its effective API base and ignores la
   assert.equal(effective.requests[0].path, "/api/v1/responses");
   assert.equal(effective.requests[0].headers.authorization, "Bearer fixture-bearer");
   assert.equal(effective.requests[0].body.model, reference.model);
+  assert.match(effective.requests[0].body.instructions, /^synthetic-method\n/);
   for (const found of [
     undefined,
     { ...model, api: "openai-completions" },

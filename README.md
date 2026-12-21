@@ -33,7 +33,7 @@ $package = Join-Path $prefix "node_modules/@mlboe/omakase"
 
 After `@mlboe/omakase@0.1.0` is published, the registry equivalent is `npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund @mlboe/omakase@0.1.0`. Use the same `package` path as above. The release command for an authorized maintainer is `npm publish "$archive" --access public`.
 
-Use [config.example.json](config.example.json) as a template for `~/.config/omakase/config.json`. Replace the placeholder endpoint and model and supply the named key in the host environment. To choose different reviewers, put complete files in `~/.config/omakase/agy.json` and `~/.config/omakase/pi.json`. An absolute `OMAKASE_CONFIG` overrides discovery. See [configuration and prompts](docs/configuration.md) for independent Gemini and Pi Responses examples, including Pi-managed credentials.
+Use [config.example.json](config.example.json) as a template for `~/.config/omakase/config.json`. Replace the placeholder endpoint and model and supply the named key in the host environment. To choose different reviewers, put complete files in `~/.config/omakase/agy.json` and `~/.config/omakase/pi.json`. An absolute `OMAKASE_CONFIG` overrides discovery. See [configuration and prompts](docs/configuration.md) for independent Gemini and Pi Responses examples, including Pi-managed credentials. An optional [local review method](docs/configuration.md#local-review-method) replaces the preset introduction and is sent to the configured reviewer.
 
 ```sh
 node "$package/dist/integrations/agy/bin.js" --check-config agy

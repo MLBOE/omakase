@@ -13,6 +13,8 @@ import { records, materialize } from "./cases.mjs";
 
 export function manifest(backend, cases) {
   const { model, preset, wire } = backend;
+  // The isolated eval child receives only packaged prompt files.
+  if (typeof preset !== "string") throw Error("Isolated evaluations require a bundled prompt preset.");
   const { promptDigest, policyDigest } = prompts(preset);
   const names = ["dist", "prompts"]
     .flatMap((dir) =>

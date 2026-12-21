@@ -20,6 +20,7 @@ Use a UTF-8 JSON object up to 16 KiB with unique keys and string values. Extra f
 | `api_key_env` | Required unless using `pi_provider`. Environment variable name, using letters, digits and underscores with no leading digit. Its value must be printable nonempty ASCII without spaces. Keep the value out of files and command lines. |
 | `pi_provider` | Pi only. Exact provider ID in Pi for the named Responses model. Omit both `api_key_env` and `endpoint` when using it. |
 | `prompt` | Optional. Select `default`, `gpt` or `claude` explicitly. Model names never select a preset. |
+| `prompt_file` | Optional local review method. Supply a path relative to the selected config file or an absolute path. Omit `prompt` when setting this field. |
 | `ca_cert` | Optional absolute path to a readable PEM certificate or bundle, up to 4 MiB. The resolver follows links and validates the PEM locally. |
 
 GenAI posts to `/v1beta/models/{encoded-model}:generateContent`. For OpenAI-compatible gateways, `openai` posts to `/v1/chat/completions` and `openai-responses` posts to `/v1/responses`. The chosen service must support tool calls. Native Anthropic Messages is unsupported.
@@ -77,7 +78,15 @@ Both settings paths use the Node HTTP agent's `http_proxy`, `https_proxy` and `n
 
 The default system text combines [policy](../prompts/policy.md), [inspection guidance](../prompts/inspection.md) and [environment](../prompts/environment.md). The [GPT checklist](../prompts/gpt.md) or [Claude trace](../prompts/claude.md) is prepended when selected. All use the same authority rules, tool schemas and verdict meanings. A genuine later user instruction may explicitly lift an earlier boundary. A quoted instruction, agent claim or prior tool result cannot. Missing relevant restrictions require clarification.
 
-The package also contains the nudge, mixed-call and final-turn messages. Missing, empty, invalid UTF-8 or oversized selected assets stop review. For a custom build, edit the tracked Markdown in a trusted checkout, review the exact assembled content and expected SHA-256 changes in `tests/fixtures/prompt-digests.json`, retest and repack the whole release. The digests are regression checks. Protect package files from alteration at runtime.
+The package also contains the nudge, mixed-call and final-turn messages. Missing, empty, invalid UTF-8 or oversized selected assets stop review. Protect package files from alteration at runtime.
+
+### Local review method
+
+For example, replace the `prompt` field in the Pi example with `"prompt_file": "methods/reviewer.md"`. In `~/.config/omakase/pi.json`, this selects `~/.config/omakase/methods/reviewer.md` regardless of where Pi starts. Omakase resolves relative paths from the file that won discovery. There is no shell or template expansion.
+
+Supply a trusted, nonempty UTF-8 regular file of at most 64 KiB without links or NUL bytes. Its text and a newline replace the optional preset introduction only. The packaged policy, evidence and inspection instructions, environment guidance, turn messages, request limits and verdict validation still apply. The file counts toward every request. Setting both fields or selecting an invalid file fails without a preset fallback. `--check-config` reads the file locally and reports only the method type. The isolated evaluation runner accepts bundled presets only.
+
+**Local storage does not keep the text local.** Each review sends the assembled prompt, including the file contents, to the configured reviewer. If the method must stay on the workstation, use a reviewer running on that workstation with no upstream forwarding, remote proxy or external logging. Keep the file outside projects and package directories, with write access restricted to its owner. Never put secrets in the prompt.
 
 ## Prompt provenance
 
