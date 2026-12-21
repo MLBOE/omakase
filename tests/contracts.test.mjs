@@ -15,6 +15,8 @@ for (const preset of ["default", "gpt", "claude"]) {
     assert.equal(p.promptDigest, digests[preset]);
     assert.ok(p.system.endsWith(prompts("default").system));
     assert.match(p.system, /preceding_assistant_context/);
+    assert.match(p.system, /containment=bypass_requested or unsandboxed/);
+    assert.doesNotMatch(p.system, /BypassSandbox/);
     assert.match(p.system, /only the specific action/);
     assert.match(p.system, /APPROVE genuine requested external effects/);
     assert.match(p.system, /file_read_error/);
@@ -107,7 +109,9 @@ for (const wire of ["genai", "openai", "openai-responses"])
         assert.equal(audit.failure, c.expect.failure);
         assert.equal(audit.inspectionStarted, c.expect.inspectionStarted ?? false);
         assert.deepEqual(context(s.requests[0].body).user_turns, [c.evidence.owner]);
-        assert.equal(context(s.requests[0].body).action.args.CommandLine, c.action.command);
+        const agy = context(s.requests[0].body);
+        assert.equal(agy.containment, "bypass_requested");
+        assert.deepEqual(agy.action.args, { CommandLine: c.action.command });
       }
       queue();
       const input = { ...c.pi.input };
@@ -127,7 +131,8 @@ for (const wire of ["genai", "openai", "openai-responses"])
       assert.equal(out, `${c.expect.pi}\n`);
       const pi = context(s.requests.at(c.reply === "partial" ? -2 : -1).body);
       assert.deepEqual(pi.user_turns, [c.evidence.owner]);
-      if (c.action.command) assert.equal(pi.action.args.CommandLine, c.action.command);
+      assert.equal(pi.containment, "unsandboxed");
+      if (c.action.command) assert.deepEqual(pi.action.args, { CommandLine: c.action.command, shell: "bash" });
       else assert.equal(pi.action.args.Path, join(s.work, c.action.path));
       if (c.expect.absent) assert.equal(fs.existsSync(join(s.work, c.expect.absent)), false);
     });
@@ -274,7 +279,11 @@ test("defer is distinct from approval, truthy bypass values never defer", async 
     );
     assert.equal(result.decision, flag ? "auto_approve" : "allow");
   }
-  assert.equal(s.requests.length, 3);
+  assert.deepEqual(
+    s.requests.map(({ body }) => context(body).containment),
+    ["bypass_requested", "unknown", "unknown"],
+  );
+  for (const { body } of s.requests) assert.deepEqual(context(body).action.args, { CommandLine: "printf inert" });
 });
 for (const wire of ["genai", "openai", "openai-responses"]) {
   test(`${wire} retry counts bytes and redirect is refused`, async (t) => {
@@ -335,6 +344,7 @@ for (const wire of ["genai", "openai", "openai-responses"]) {
     s.responses.push([view("proposed://Content")], [verdict()]);
     const big = { name: "write_file", args: { Path: join(s.root, "outside"), Content: "文".repeat(79000) } };
     await s.launch(s.event(big));
+    assert.equal(context(s.requests.at(-2).body).containment, "unknown");
     assert.ok(context(s.requests.at(-2).body).action.args.Content.continue_at);
     assert.ok(s.audit().inspectionBytes > 0 && s.audit().inspectionBytes <= 131072);
     assert.ok(s.requests.every((r) => r.size <= 196608));

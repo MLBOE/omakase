@@ -64,7 +64,6 @@ export function reviewPi(
   const args = shell
     ? {
         CommandLine: input.command,
-        BypassSandbox: true,
         shell: tool,
         shellPath: input.shellPath,
         timeout: input.timeout,
@@ -93,7 +92,8 @@ export function reviewPi(
         transcript_gaps: gaps ? "Some user input could not be verified; restrictions unknown." : undefined,
         standing_instructions: instructions(rules, limits.instructions, withheld),
         recent_agent_actions: [],
-        why_reviewed: `Pi built-in ${tool} on persistent host. No sandbox or snapshot. Only matched live user input is included. Tool effects are unknown. Ask if missing restrictions are relevant.`,
+        containment: "unsandboxed",
+        why_reviewed: `Pi built-in ${tool} on persistent host. No snapshot. Only matched live user input is included. Tool effects are unknown. Ask if missing restrictions are relevant.`,
       }),
     },
     (abort) => piBackend(registry, abort),

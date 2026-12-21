@@ -121,7 +121,8 @@ test("real bash preflight and active live input only", async () => {
   const result = await call("bash", { command: "printf approved" }, "approve");
   assert.equal(result.isError, false);
   assert.equal(result.result.content[0].text, "approved");
-  assert.equal(context().action.args.BypassSandbox, true);
+  assert.equal(context().containment, "unsandboxed");
+  assert.ok(!("BypassSandbox" in context().action.args));
   assert.equal(context().action.args.CommandLine, "printf approved");
   assert.deepEqual(context().user_turns, ["Review this synthetic call."]);
   assert.equal(context().transcript_start_omitted, true);
@@ -217,6 +218,8 @@ test("headless asks and denials stop before tools run", async () => {
     assert.equal((await call(tool, args, "deny")).isError, true);
     assert.equal(requests.length, 1);
     assert.match(context().why_reviewed, new RegExp(tool));
+    assert.equal(context().containment, "unsandboxed");
+    assert.ok(!("BypassSandbox" in context().action.args));
   }
 });
 

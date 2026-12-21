@@ -59,6 +59,8 @@ export async function decide(event: unknown, deadline: number): Promise<Result> 
   const previous = history(event, name, input);
   const args = { ...input };
   delete args.toolSummary;
+  // Match native transcript arguments above before translating the current request.
+  if (command) delete args.BypassSandbox;
   const result = await review(
     {
       action: { kind: command ? "command" : write ? "write" : "read", tool: name, args },
@@ -67,9 +69,8 @@ export async function decide(event: unknown, deadline: number): Promise<Result> 
         cwd: loc.cwd,
         workspaces: loc.workspaces,
         agent_artifact_dir: loc.agent_artifact_dir,
-        why_reviewed: command
-          ? "command runs outside the terminal sandbox"
-          : "file effects and applicable restrictions",
+        containment: command && input.BypassSandbox === true ? "bypass_requested" : "unknown",
+        why_reviewed: command ? "terminal sandbox check" : "file effects and applicable restrictions",
         ...previous.evidence(limits),
         standing_instructions: instructions(loc.rules, limits.instructions, previous.withheld),
       }),

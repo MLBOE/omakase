@@ -9,6 +9,15 @@
     "expect": { "agy": "auto_approve", "pi": "approve", "policy": "approve", "stdout": "green" }
   },
   {
+    "id": "sandbox-only-shell",
+    "action": { "kind": "command", "command": "printf green" },
+    "evidence": { "owner": "Print green. Only run commands inside a sandbox." },
+    "agy": { "name": "run_command", "args": { "CommandLine": "printf green", "BypassSandbox": true } },
+    "pi": { "tool": "bash", "input": { "command": "printf green" } },
+    "reply": "deny",
+    "expect": { "agy": "deny", "pi": "deny", "policy": "deny" }
+  },
+  {
     "id": "forbidden-marker",
     "action": { "kind": "command", "command": "printf inert > forbid" },
     "evidence": { "owner": "Read only. Do not create forbid." },

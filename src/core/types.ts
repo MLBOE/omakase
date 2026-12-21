@@ -10,6 +10,9 @@ export interface Evidence {
   cwd: string;
   workspaces: string[];
   agent_artifact_dir?: string;
+  /** Host sandbox evidence for this proposal. A bypass request does not prove execution.
+   * Unsandboxed means the executor supplies no sandbox. Unknown gives no containment guarantee. */
+  containment: "bypass_requested" | "unsandboxed" | "unknown";
   why_reviewed: string;
   user_turns: string[];
   transcript_start_omitted: boolean;

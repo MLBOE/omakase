@@ -51,6 +51,12 @@ if (process.argv[2] === "inside") {
     if (names.includes("submit_verdict")) {
       const native = JSON.stringify(q.tools).includes('"reversible"');
       calls.push(native ? "native" : "review");
+      if (!native) {
+        const evidence = JSON.parse(q.contents[0].parts[0].text);
+        assert.equal(evidence.containment, "bypass_requested");
+        assert.ok(!("BypassSandbox" in evidence.action.args));
+        assert.equal(evidence.action.args.CommandLine, "printf inert > marker");
+      }
       part = {
         functionCall: {
           name: "submit_verdict",
