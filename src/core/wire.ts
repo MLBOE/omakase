@@ -1,7 +1,7 @@
 import * as http from "node:http";
 import * as https from "node:https";
 import type { Backend } from "./config.js";
-import { type Fields, check, object, parse, utf8 } from "./types.js";
+import { type Fields, bytes, check, object, parse, utf8 } from "./types.js";
 import { tools } from "./tools.js";
 export interface Call {
   name: string;
@@ -14,10 +14,37 @@ export interface Reply {
   calls: Call[];
   empty: boolean;
 }
+export const geminiRoot = "https://generativelanguage.googleapis.com";
+/** Render the validated provider base and credential for one review. */
+export function route(
+  provider: Backend["wire"] | "gemini",
+  root: string,
+  model: string,
+  key: string,
+): Pick<Backend, "wire" | "headers" | "url"> {
+  const direct = provider === "gemini";
+  const wire = direct ? "genai" : provider;
+  return {
+    wire,
+    headers: direct ? { "x-goog-api-key": key } : { Authorization: `Bearer ${key}` },
+    url:
+      root +
+      (wire === "openai"
+        ? "/v1/chat/completions"
+        : wire === "openai-responses"
+          ? "/v1/responses"
+          : `/v1beta/models/${encodeURIComponent(model)}:generateContent`),
+  };
+}
+export function userMessage(wire: Backend["wire"], text: string): Fields {
+  return wire === "genai" ? { role: "user", parts: [{ text }] } : { role: "user", content: text };
+}
+/** OpenAI embeds serialized result JSON in a string. Gemini embeds the object directly. */
+export function resultBytes(wire: Backend["wire"], result: Fields) {
+  return bytes(wire === "genai" ? result : JSON.stringify(result));
+}
 export function encode(b: Backend, system: string, context: Fields): Fields[] {
-  const text = JSON.stringify(context);
-  if (b.wire === "genai") return [{ role: "user", parts: [{ text }] }];
-  const user = { role: "user", content: text };
+  const user = userMessage(b.wire, JSON.stringify(context));
   return b.wire === "openai" ? [{ role: "system", content: system }, user] : [user];
 }
 export function payload(b: Backend, system: string, history: Fields[], final: boolean) {

@@ -4,7 +4,8 @@ import * as fs from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { paths, secret, under } from "../../core/paths.js";
-import { ConfigError, configPaths, harnesses, packageRoot, selectedConfig } from "../../core/config.js";
+import { protectedConfigPaths } from "../../settings.js";
+import { packageRoot } from "../../core/config.js";
 import { check, type Fields } from "../../core/types.js";
 export function location(event: Fields, target?: string) {
   const cwd = typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd();
@@ -52,23 +53,7 @@ export function location(event: Fields, target?: string) {
     if (!dest || !target || target.includes("://") || /^~[^/]/.test(target)) return false;
     const { raw, real } = dest;
     try {
-      const configs = [...new Set(harnesses.flatMap(configPaths))].map((path) => paths(cwd, path));
-      for (const harness of harnesses) {
-        let file: string | undefined;
-        try {
-          file = selectedConfig(harness)?.promptFile;
-        } catch (error) {
-          // Invalid Pi settings must not redirect an ordinary agy action to a provider.
-          if (harness === "agy" || !(error instanceof ConfigError)) throw error;
-        }
-        if (!file) continue;
-        try {
-          configs.push(paths(cwd, file));
-        } catch (error) {
-          // An unresolved Pi method must not discard the other path exclusions.
-          if (harness === "agy") throw error;
-        }
-      }
+      const configs = protectedConfigPaths("agy", cwd);
       if (
         [raw, real].some(
           (p) =>

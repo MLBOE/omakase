@@ -1,8 +1,8 @@
-import { homedir } from "node:os";
-import { dirname, join, isAbsolute, resolve } from "node:path";
+import { geminiRoot, route } from "./wire.js";
+import { join, isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import { X509Certificate } from "node:crypto";
-import { object, parse } from "./types.js";
+import type { Fields } from "./types.js";
 import { assetText, textFile, hash } from "./paths.js";
 /** A bundled method or an absolute local method path. Never serialize the latter. */
 export type Preset = "default" | "gpt" | "claude" | { file: string };
@@ -30,7 +30,7 @@ export class ConfigError extends Error {
     super(setupMessages[setupCode]);
   }
 }
-function requireSetting(value: unknown, code: SetupCode): asserts value {
+export function requireSetting(value: unknown, code: SetupCode): asserts value {
   if (!value) throw new ConfigError(code);
 }
 /** One resolved backend per review. Never serialize credentials into receipts. */
@@ -97,7 +97,7 @@ export function backend(
     direct || provider === "genai" || provider === "openai" || provider === "openai-responses",
     "provider",
   );
-  const root = direct ? "https://generativelanguage.googleapis.com" : base?.replace(/\/$/, "");
+  const root = direct ? geminiRoot : base?.replace(/\/$/, "");
   requireSetting(root && (!direct || base === undefined), "endpoint");
   const m =
     /^(https?):\/\/([a-zA-Z0-9.-]+|\[[a-fA-F0-9:.]+\])(?::([0-9]{1,5}))?((?:\/[a-zA-Z0-9._~-]+)*)$/.exec(
@@ -113,20 +113,11 @@ export function backend(
       URL.canParse(root),
     "endpoint",
   );
-  const wire = direct ? "genai" : provider;
   return {
-    wire,
+    ...route(provider, root, model, key),
     model,
     preset,
     ca: caPath === undefined ? undefined : readCA(caPath),
-    headers: direct ? { "x-goog-api-key": key } : { Authorization: `Bearer ${key}` },
-    url:
-      root +
-      (wire === "openai"
-        ? "/v1/chat/completions"
-        : wire === "openai-responses"
-          ? "/v1/responses"
-          : `/v1beta/models/${encodeURIComponent(model)}:generateContent`),
   };
 }
 function readCA(path: string) {
@@ -150,51 +141,7 @@ export interface PiReference {
   preset: Preset;
   ca?: string;
 }
-export function configPaths(harness: Harness) {
-  const explicit = process.env.OMAKASE_CONFIG;
-  if (explicit !== undefined) {
-    requireSetting(isAbsolute(explicit) && !explicit.includes("\0"), "config_path");
-    return [explicit];
-  }
-  const dir = join(homedir(), ".config/omakase");
-  return [join(dir, `${harness}.json`), join(dir, "config.json")];
-}
-/** Resolve the same operator-owned files for review and agy's path exclusions. */
-export function selectedConfig(harness: Harness) {
-  let selected: string | undefined;
-  let raw: string | undefined;
-  for (const path of configPaths(harness)) {
-    try {
-      raw = textFile(path, 16384);
-      selected = path;
-      break;
-    } catch (e) {
-      if (process.env.OMAKASE_CONFIG !== undefined || (e as NodeJS.ErrnoException).code !== "ENOENT")
-        throw new ConfigError("config_read");
-    }
-  }
-  if (raw === undefined || !selected) return;
-  let c: unknown;
-  try {
-    c = parse(raw);
-  } catch {
-    throw new ConfigError("config_json");
-  }
-  requireSetting(object(c), "config_json");
-  const file = c.prompt_file;
-  if (file === undefined) return { c };
-  requireSetting(
-    c.prompt === undefined && typeof file === "string" && file.trim() && !file.includes("\0"),
-    "prompt_file",
-  );
-  if (process.platform === "win32" && !/^[a-z]:[\\/]/i.test(file))
-    requireSetting(!isAbsolute(file) && !file.includes(":"), "prompt_file");
-  return { c, promptFile: resolve(dirname(selected), file) };
-}
-export function configured(harness: Harness, fallback: () => Backend): Backend | PiReference {
-  const selected = selectedConfig(harness);
-  if (!selected) return fallback();
-  const { c, promptFile } = selected;
+export function configured(harness: Harness, c: Fields, promptFile?: string): Backend | PiReference {
   requireSetting(
     Object.keys(c).every((k) =>
       [

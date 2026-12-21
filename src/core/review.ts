@@ -10,7 +10,7 @@ import {
   chars,
   bytes,
 } from "./types.js";
-import { encode, payload, send, decode, exchange, response } from "./wire.js";
+import { encode, payload, send, decode, exchange, response, userMessage, resultBytes } from "./wire.js";
 import { page, inspect, inspectionError } from "./inspection.js";
 const maxRequest = 192 * 1024,
   totalRequests = 512 * 1024,
@@ -103,10 +103,7 @@ export async function review(
     r.policyDigest = p.policyDigest;
     phase = "budget";
     const { history, proposed, cwd } = prepare(req, b, p.system);
-    const guide = (text: string) =>
-      history.push(
-        b.wire === "genai" ? { role: "user", parts: [{ text }] } : { role: "user", content: text },
-      );
+    const guide = (text: string) => history.push(userMessage(b.wire, text));
     let nudged = false,
       empty = false,
       slowest = 0,
@@ -230,7 +227,7 @@ export async function review(
           return () => ({ result });
         }
       });
-      const cost = (result: Fields) => (b.wire === "genai" ? bytes(result) : bytes(JSON.stringify(result)));
+      const cost = (result: Fields) => resultBytes(b.wire, result);
       const pages = builders.map((fn) => fn(96 * 1024));
       // Fit small results first so a listing or short helper doesn't lose its share.
       const order = pages.map((_, i) => i).sort((i, j) => cost(pages[i].result) - cost(pages[j].result));
