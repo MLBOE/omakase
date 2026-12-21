@@ -11,6 +11,7 @@ import {
   type ToolCallEvent,
 } from "@earendil-works/pi-coding-agent";
 
+import { paths } from "../../core/paths.js";
 import { ConfigError } from "../../core/config.js";
 import { chars, shorten } from "../../core/types.js";
 import { reviewPi, supportsBuiltin } from "./review.js";
@@ -35,9 +36,12 @@ function action(event: ToolCallEvent, cwd: string) {
   const rawPath = "path" in input ? input.path : undefined;
   if (rawPath !== undefined && typeof rawPath !== "string") return;
   let path = (rawPath || ".").replace(/^@/, "").replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ");
-  if (path === "~" || path.startsWith("~/")) path = homedir() + path.slice(1);
+  // Pi converts MSYS/WSL drive spellings on Windows. Reject ambiguous rooted paths.
+  if (process.platform === "win32" && /^[\\/]/.test(path)) return;
+  if (path === "~" || path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\")))
+    path = homedir() + path.slice(1);
   if (path.startsWith("file://")) path = fileURLToPath(path);
-  path = resolve(cwd, path);
+  path = process.platform === "win32" ? paths(cwd, path).raw : resolve(cwd, path);
   // read may try alternate Unicode spellings of a missing file. Never approve a guessed path.
   if (tool === "read" && !existsSync(path)) return "not_found" as const;
   return { ...input, path };

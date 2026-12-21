@@ -1,4 +1,4 @@
-import { dirname, join, basename } from "node:path";
+import { dirname, join, basename, sep } from "node:path";
 import { realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { read } from "../../core/paths.js";
@@ -16,7 +16,11 @@ function transcript(path: string) {
   const records: RecordEntry[] = [];
   let gaps = false;
   try {
-    const { data, partial } = read(realpathSync.native(path), 4194304, true);
+    const { data, partial } = read(
+      process.platform === "linux" ? realpathSync.native(path) : path,
+      4194304,
+      true,
+    );
     const boundary = data.indexOf(10);
     let start = partial ? (boundary < 0 ? data.length : boundary + 1) : 0;
     while (start < data.length) {
@@ -190,7 +194,7 @@ export function history(event: Fields, name: string, args: Fields) {
     uuid.test(id) &&
     id !== event.conversationId &&
     basename(own) === event.conversationId &&
-    path.endsWith("/.system_generated/logs/transcript_full.jsonl")
+    path.endsWith(sep + join(".system_generated", "logs", "transcript_full.jsonl"))
       ? transcript(join(dirname(own), id, ".system_generated/logs/transcript_full.jsonl"))
       : undefined;
   // Never reintroduce a relayed or delegated turn through the unlabelled fallback.

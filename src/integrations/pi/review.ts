@@ -70,9 +70,12 @@ export function reviewPi(
         timeout: input.timeout,
       }
     : { ...rest, Path: path };
-  const privateRoots = privateDirs.flatMap((dir) => (dir ? [paths(cwd, dir).real] : []));
+  // Fold case only when withholding private paths, never to grant workspace access.
+  const privateKey = (path: string) =>
+    process.platform === "linux" ? path : path.normalize("NFC").toLowerCase();
+  const privateRoots = privateDirs.flatMap((dir) => (dir ? [privateKey(paths(cwd, dir).real)] : []));
   const withheld = (path: string) =>
-    path.toLowerCase().endsWith(".jsonl") || privateRoots.some((dir) => under(path, dir));
+    path.toLowerCase().endsWith(".jsonl") || privateRoots.some((dir) => under(privateKey(path), dir));
   const genuineTurns = turns.map((text) => ({ text }));
   return review(
     {

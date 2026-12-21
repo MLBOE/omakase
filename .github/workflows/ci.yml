@@ -39,12 +39,31 @@ jobs:
           node --test
           --test-skip-pattern='^isolated eval proxy attests resolved (openai|genai) and withholds outside tree$'
           tests/*.test.mjs
+      - name: Streaming review deadlines
+        run: npm run test:deadline
       - name: Synthetic Pi SDK, print, RPC and TUI
         env:
           PI_SKIP_VERSION_CHECK: "1"
-        run: >-
-          node --test
-          --test-skip-pattern='^stalled in-process reviewer fails closed at its deadline$'
-          tests/pi.smoke.mjs
+        run: npm run smoke:pi
       - name: Package and clean install
         run: node tests/package.mjs
+
+  portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22.x
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run build
+      - run: node --test tests/portable.test.mjs
+      - run: npm run test:package

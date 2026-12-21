@@ -1,4 +1,4 @@
-export const tools = [
+const definitions = [
   {
     name: "view_file",
     description:
@@ -73,3 +73,7 @@ export const tools = [
     },
   },
 ];
+
+// Only Linux exposes the verified directory descriptor used by list_dir.
+export const tools =
+  process.platform === "linux" ? definitions : definitions.filter((tool) => tool.name !== "list_dir");

@@ -1,37 +1,63 @@
 // Run after the clean build. Reuse dist for both pack commands without running prepack again.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { globSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  globSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 
-const scratch = mkdtempSync(join(tmpdir(), "omakase-package-"));
+const scratch = mkdtempSync(join(realpathSync.native(tmpdir()), "omakase-package-"));
+// On Windows npm is a cmd shim. Use the CLI that started npm run test:package.
+const npm = (args, options) =>
+  process.env.npm_execpath
+    ? execFileSync(process.execPath, [process.env.npm_execpath, ...args], options)
+    : execFileSync("npm", args, options);
 try {
   const pack = (...args) => {
     const entries = JSON.parse(
-      execFileSync("npm", ["pack", "--offline", "--ignore-scripts", "--json", ...args], { encoding: "utf8" }),
+      npm(["pack", "--offline", "--ignore-scripts", "--json", ...args], { encoding: "utf8" }),
     );
     assert.equal(entries.length, 1);
     return entries[0];
   };
-  const expectedFiles = globSync([
-    "dist/**/*.js",
-    "prompts/*.md",
-    "docs/*.md",
-    "config.example.json",
-    "LICENSE",
-    "package.json",
-    "README.md",
-  ]).sort();
+  const prompts = readdirSync("prompts", { recursive: true, withFileTypes: true })
+    .filter((entry) => !entry.isDirectory())
+    .map((entry) => {
+      assert.ok(entry.isFile());
+      return join(entry.parentPath, entry.name).replaceAll("\\", "/");
+    });
+  const expectedFiles = [
+    ...prompts,
+    ...globSync([
+      "dist/**/*.js",
+      "docs/*.md",
+      "config.example.json",
+      "LICENSE",
+      "package.json",
+      "README.md",
+    ]).map((name) => name.replaceAll("\\", "/")),
+  ].sort();
   const dryRun = pack("--dry-run");
   assert.deepEqual(dryRun.files.map(({ path }) => path).sort(), expectedFiles);
   const archive = pack("--pack-destination", scratch);
   assert.deepEqual(archive.files, dryRun.files);
+  const listing = execFileSync("tar", ["-tzf", join(scratch, archive.filename)], { encoding: "utf8" });
+  assert.deepEqual(
+    listing.trim().split(/\r?\n/).sort(),
+    expectedFiles.map((name) => `package/${name}`),
+  );
   console.log(`Dry run and tarball agree on ${expectedFiles.length} published files.`);
 
   const install = join(scratch, "install");
-  execFileSync(
-    "npm",
+  npm(
     [
       "install",
       "--offline",
@@ -50,7 +76,7 @@ try {
   assert.equal(manifest.name, "@mlboe/omakase");
   assert.equal(manifest.version, archive.version);
   assert.deepEqual(manifest.engines, { node: "^22.21.0 || >=24.5.0" });
-  assert.deepEqual(manifest.os, ["linux"]);
+  assert.equal(manifest.os, undefined);
   assert.equal(manifest.publishConfig.access, "public");
   assert.equal(manifest.repository.url, "git+https://github.com/MLBOE/omakase.git");
   assert.equal(manifest.homepage, "https://github.com/MLBOE/omakase#readme");
@@ -64,34 +90,70 @@ try {
   for (const entry of Object.values(manifest.exports))
     assert.ok(expectedFiles.includes(entry.slice(2)), entry);
 
-  const result = execFileSync(join(modules, ".bin/omakase"), ["--check-config"], {
+  for (const file of prompts) {
+    const source = readFileSync(file);
+    assert.doesNotMatch(source.toString("utf8"), /\p{Script=Han}/u, file);
+    assert.deepEqual(readFileSync(join(pkg, file)), source, file);
+  }
+  const shim = join(modules, process.platform === "win32" ? ".bin/omakase.cmd" : ".bin/omakase");
+  assert.ok(existsSync(shim));
+  const cli = process.platform === "win32" ? [process.execPath, join(pkg, manifest.bin.omakase)] : [shim];
+  const options = {
     cwd: scratch,
     encoding: "utf8",
     env: {
       HOME: scratch,
-      PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+      USERPROFILE: scratch,
+      SystemRoot: process.env.SystemRoot,
+      PATH: [dirname(process.execPath), process.env.PATH].join(delimiter),
       OMAKASE_CONFIG: join(pkg, "config.example.json"),
       OMAKASE_API_KEY: "synthetic",
     },
-  });
+  };
+  const result = execFileSync(cli[0], [...cli.slice(1), "--check-config"], options);
   assert.match(result, /Reviewer settings loaded \(openai, gpt\)\. No request sent\./);
   process.stdout.write(result);
+  const digests = JSON.parse(readFileSync("tests/fixtures/prompt-digests.json", "utf8"));
+  const probe = `
+    import { prompts } from "./install/node_modules/@mlboe/omakase/dist/core/config.js";
+    import { createHash } from "node:crypto";
+    const digest = (text) => createHash("sha256").update(text).digest("hex");
+    const hashes = {};
+    for (const name of ["default", "gpt", "claude"]) {
+      const prompt = prompts(name);
+      hashes[name] = digest(prompt.system);
+      for (const part of ["nudge", "mixed", "final"]) hashes[part] = digest(prompt[part]);
+    }
+    console.log(JSON.stringify(hashes));
+  `;
+  const resolvePrompts = () =>
+    execFileSync(process.execPath, ["--input-type=module", "--eval", probe], { ...options, stdio: "pipe" });
+  assert.deepEqual(JSON.parse(resolvePrompts()), digests);
+  for (const file of prompts) {
+    const installed = join(pkg, file);
+    const missing = `${installed}.missing`;
+    renameSync(installed, missing);
+    assert.throws(resolvePrompts, /prompt assets/, file);
+    renameSync(missing, installed);
+  }
+  console.log(`Verified ${prompts.length} installed prompt files, all presets and missing-asset rejection.`);
   // Exercise the installed package with Pi's own loader in disposable global settings.
-  execFileSync(
-    process.execPath,
-    ["--test", "--test-name-pattern=^(native Pi|interactive Pi)", "tests/pi.smoke.mjs"],
-    {
-      stdio: "inherit",
-      env: {
-        HOME: scratch,
-        TMPDIR: scratch,
-        PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
-        PACKAGE_ROOT: pkg,
-        PI_OFFLINE: "1",
-        PI_SKIP_VERSION_CHECK: "1",
+  if (process.platform === "linux")
+    execFileSync(
+      process.execPath,
+      ["--test", "--test-name-pattern=^(native Pi|interactive Pi)", "tests/pi.smoke.mjs"],
+      {
+        stdio: "inherit",
+        env: {
+          HOME: scratch,
+          TMPDIR: scratch,
+          PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+          PACKAGE_ROOT: pkg,
+          PI_OFFLINE: "1",
+          PI_SKIP_VERSION_CHECK: "1",
+        },
       },
-    },
-  );
+    );
 } finally {
   rmSync(scratch, { recursive: true, force: true });
 }

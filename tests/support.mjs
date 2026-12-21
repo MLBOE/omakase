@@ -61,7 +61,7 @@ export function envelope(wire, calls, turn = 1) {
   };
 }
 export function sandbox(t) {
-  const root = fs.mkdtempSync(join(tmpdir(), "omakase-test-"));
+  const root = fs.mkdtempSync(join(fs.realpathSync.native(tmpdir()), "omakase-test-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const work = join(root, "work"),
     home = join(root, "home"),
@@ -72,7 +72,9 @@ export function sandbox(t) {
   fs.writeFileSync(join(work, "note"), "blue");
   const env = {
     HOME: home,
-    PATH: "/usr/bin:/bin",
+    USERPROFILE: home,
+    SystemRoot: process.env.SystemRoot,
+    PATH: process.platform === "win32" ? process.env.PATH : "/usr/bin:/bin",
     XDG_STATE_HOME: join(root, "state"),
     TMPDIR: root,
     AGY_APPROVE_LOG: log,

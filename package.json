@@ -7,9 +7,6 @@
   "engines": {
     "node": "^22.21.0 || >=24.5.0"
   },
-  "os": [
-    "linux"
-  ],
   "bin": {
     "omakase": "dist/integrations/agy/bin.js"
   },
@@ -33,7 +30,8 @@
     "docs/*.md"
   ],
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.json",
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json",
+    "test:package": "node tests/package.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "biome lint src tests/*.mjs evals/*.mjs",
     "test": "npm run build && node --test tests/*.test.mjs",

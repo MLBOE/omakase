@@ -21,7 +21,9 @@ For another integration, keep source authentication, target resolution, shortcut
 
 ## Disposable checks
 
-[GitHub Actions](../.github/workflows/ci.yml) builds once on Linux and Node 22, runs the contract suite and synthetic Pi SDK, print, RPC and terminal checks, then verifies the dry-run package manifest, tarball, offline install and installed `omakase --check-config`. The CI commands skip the two eval proxy contracts that need Bubblewrap and the Pi smoke that waits for the full review deadline. The full commands below also cover those cases, the agy streaming deadlines and the installed agy host smoke. Live evaluations require a separate opt-in.
+[GitHub Actions](../.github/workflows/ci.yml) runs Linux type, lint, hygiene, contract, streaming deadline and Pi SDK, print, RPC and terminal tests. The Linux job excludes the eval proxy tests that require Bubblewrap user namespaces. A full local run also needs the pinned agy binary. Hosted macOS and Windows jobs run the build, `node --test tests/portable.test.mjs` and `npm run test:package`. These exercise native paths and a loopback review. They do not run installed agy or Pi sessions. The Windows check verifies npm's command shim exists and runs the installed JavaScript bin with Node.
+
+The package test requires `tar`. It derives the prompt inventory from the source directory, compares the dry run with the actual archive listing, installs offline, compares the bytes of every prompt and checks the assembled presets and guidance from outside the checkout. Removing each installed asset must make that check fail. Linux additionally exercises native Pi installation, confirmation and removal alongside a second extension in a disposable home. Synthetic multilingual examples in the issue 183 corpus and its generators exercise Chinese document edits, escaping and long payloads. Tests also use multibyte characters for truncation, byte bounds and paging.
 
 Use a clean archive, Linux with Bubblewrap and Node 22.21+ (within Node 22) or 24.5+. The TLS fixture requires OpenSSL. The Pi terminal checks require `script` and a working pseudo-terminal. Supply the installed agy executable's absolute path before resetting HOME. The lockfile pins Pi 1.10.0 for the SDK and default CLI. To check an installed CLI instead, pass its absolute executable via `PI_CLI`. Use a fresh temporary directory for every run.
 
@@ -41,6 +43,7 @@ env -i HOME="$box/home" TMPDIR="$box/tmp" PATH="$PATH" AGY_BIN="$(command -v agy
     npm run test:deadline
     npm run smoke:agy
     npm run smoke:pi
+    npm run test:package
     npm pack --dry-run
     npm pack
   '

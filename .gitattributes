@@ -1,0 +1,3 @@
+# Prompt digests and the executable shebang must be identical on every checkout.
+prompts/*.md text eol=lf
+src/**/*.ts text eol=lf

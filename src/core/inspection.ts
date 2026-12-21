@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import { check, object, chars, utf8, type Fields, type ReviewRequest } from "./types.js";
-import { paths, read, secret, opened, fdPath, hash, EvidenceError } from "./paths.js";
+import { paths, read, secret, under, opened, fdPath, hash, EvidenceError } from "./paths.js";
 import type { Call } from "./wire.js";
 // biome-ignore lint/suspicious/noControlCharactersInRegex: Unicode line separators include C0 file, group and record separators.
 const lineBreak = /\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/g;
@@ -96,6 +96,7 @@ export function inspect(req: ReviewRequest, cwd: string, proposals: Map<string, 
   if (!prop) {
     if (path.startsWith("proposed://")) throw new EvidenceError("invalid_request");
     const { raw, real } = paths(cwd, path);
+    if (process.platform !== "linux" && !under(real, cwd)) throw new EvidenceError("withheld");
     if (secret(raw) || secret(real) || req.withheld?.(real)) throw new EvidenceError("withheld");
     path = real;
   }

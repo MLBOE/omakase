@@ -5,6 +5,8 @@ import { check, type Fields } from "../../core/types.js";
 import { opened, fdPath } from "../../core/paths.js";
 const root = () => join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "agy-approve-for-me");
 export function log(row: Fields) {
+  // The descriptor-relative append and POSIX ownership checks are Linux-only.
+  if (process.platform !== "linux") return;
   const path = process.env.AGY_APPROVE_LOG || join(root(), "decisions.jsonl");
   fs.mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const { O_WRONLY, O_APPEND, O_NONBLOCK, O_NOFOLLOW, O_CREAT } = fs.constants;

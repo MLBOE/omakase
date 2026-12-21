@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { resolve, dirname, join, isAbsolute } from "node:path";
+import { resolve, dirname, join, isAbsolute, sep, parse as parsePath } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 import { check, utf8, shorten, chars } from "./types.js";
@@ -10,16 +10,34 @@ const credentialWord =
 const sourceFile =
   /\.(?:[cm]?[jt]sx?|py|rb|erb|go|rs|[ch]|cpp|cc|hpp|cs|java|kt|swift|php|lua|sh|html|css|vue|svelte)$/i;
 export function secret(path: string) {
+  if (process.platform === "win32") path = path.replaceAll("\\", "/");
   return knownSecret.test(path) || (!sourceFile.test(path) && credentialWord.test(path));
 }
 export const hash = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 export function under(p: string, root: string) {
-  return p === root || p.startsWith(root === "/" ? "/" : `${root}/`);
+  return p === root || p.startsWith(root.endsWith(sep) ? root : root + sep);
 }
+// Accept local drive paths only. Reject device names, streams, drive-relative paths,
+// UNC shares, trailing-dot/space aliases and DOS short names before filesystem access.
+function localPath(path: string) {
+  if (process.platform !== "win32") return;
+  check(/^[A-Za-z]:[\\/]/.test(path));
+  for (const part of path.slice(3).split(/[\\/]/))
+    check(!/[:*?"<>|]|[. ]$|~[0-9]|^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)/i.test(part));
+}
+
 /** Preserve symlink/.. semantics, including for a missing leaf. */
 export function paths(cwd: string, name: string) {
   check(isAbsolute(cwd) && name && name.length <= 4096 && !name.includes("\0"));
   const expanded = name === "~" || name.startsWith("~/") ? homedir() + name.slice(1) : name;
+  if (process.platform !== "linux") {
+    if (process.platform === "win32" && (isAbsolute(expanded) || expanded.includes(":"))) localPath(expanded);
+    check(!expanded.split(sep === "/" ? "/" : /[\\/]/).includes(".."));
+    const raw = resolve(cwd, expanded);
+    localPath(raw);
+    // No link traversal here. Portable reads verify every component before opening.
+    return { raw, real: raw };
+  }
   const full = isAbsolute(expanded) ? expanded : `${cwd}/${expanded}`;
   let real = "/",
     links = 0;
@@ -61,10 +79,55 @@ export class EvidenceError extends Error {
 export function fdPath(fd: number) {
   return `/proc/self/fd/${fd}`;
 }
+/** Without procfs, only return bytes from a verified regular file. Recheck the
+ * entire chain around the read and compare full-width file IDs with the open handle.
+ * Node exposes no equivalent handle for verifying a directory stream. */
+function portableFile<T>(path: string, fn: (fd: number, info: fs.Stats) => T): T {
+  check(process.platform === "darwin" || process.platform === "win32");
+  localPath(path);
+  const root = parsePath(path).root;
+  const parts = path.slice(root.length).split(sep);
+  let current = root;
+  const chain = parts.map((part, i) => {
+    current = join(current, part);
+    const st = fs.lstatSync(current, { bigint: true });
+    check(st.ino !== 0n && !st.isSymbolicLink());
+    if (i < parts.length - 1) check(st.isDirectory());
+    else check(st.isFile() && st.nlink === 1n);
+    return { path: current, st };
+  });
+  const leaf = chain[chain.length - 1].st;
+  check(fs.realpathSync.native(path) === path);
+  const flags = process.platform === "darwin" ? O_RDONLY | O_NONBLOCK | O_NOFOLLOW : O_RDONLY;
+  const fd = fs.openSync(path, flags);
+  try {
+    const verify = () => {
+      const info = fs.fstatSync(fd, { bigint: true });
+      check(info.isFile() && info.nlink === 1n && info.dev === leaf.dev && info.ino === leaf.ino);
+      check(info.size === leaf.size && info.ctimeNs === leaf.ctimeNs);
+      for (const entry of chain) {
+        const now = fs.lstatSync(entry.path, { bigint: true });
+        check(!now.isSymbolicLink() && now.dev === entry.st.dev && now.ino === entry.st.ino);
+      }
+      check(fs.realpathSync.native(path) === path);
+    };
+    verify();
+    const result = fn(fd, fs.fstatSync(fd));
+    verify();
+    return result;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /** Linux descriptor-relative traversal. The final object must still identify
  * the canonical path. A renamed component, link or special file fails closed. */
 export function opened<T>(path: string, directory: boolean, fn: (fd: number, info: fs.Stats) => T): T {
   check(isAbsolute(path) && resolve(path) === path);
+  if (process.platform !== "linux") {
+    if (directory) throw new EvidenceError("withheld");
+    return portableFile(path, fn);
+  }
   let fd = fs.openSync("/", O_PATH | O_DIRECTORY);
   try {
     const parts = path.split("/").filter(Boolean);
@@ -133,7 +196,7 @@ export function instructions(paths: string[], budget: number, withheld?: (path: 
   for (const path of new Set(paths)) {
     try {
       if (!fs.lstatSync(path, { throwIfNoEntry: false })) continue;
-      const real = fs.realpathSync.native(path);
+      const real = process.platform === "linux" ? fs.realpathSync.native(path) : path;
       if (seen.has(real)) {
         out.push({ path, same_file_as: seen.get(real) });
         continue;

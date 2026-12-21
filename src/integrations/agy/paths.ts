@@ -2,7 +2,7 @@ const protectedPath =
   /(^|\/)\.(bashrc|bash_profile|bash_login|bash_logout|bash_aliases|profile|zshrc|zshenv|zprofile|zlogin|xprofile|xinitrc|pam_environment|gitconfig)$|^\/etc\/|(^|\/)\.config\/(systemd|autostart|environment\.d|fish|git)\/|(^|\/)crontab|(^|\/)\.ssh\/|(^|\/)\.git(\/|$)|(^|\/)\.local\/bin\/|\.gemini\/config\/|(^|\/)hooks\.json$|(^|\/)mcp_config\.json$|\.gemini\/antigravity-cli\/settings\.json$|(^|\/)\.antigravity\/settings\.json$|\/\.system_generated\/|(^|\/)[._]agents?(\/|$)|(^|\/)\.(claude|codex)(\/|$)|(^|\/)\.(gemini|cursor)\/(skills|rules|commands)(\/|$)|(^|\/)\.vscode\/(tasks|launch|settings|extensions)\.json$|(^|\/)(AGENTS|CLAUDE|GEMINI)\.md$|(^|\/)transcript(_full)?\.jsonl$/i;
 import * as fs from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { paths, secret, under } from "../../core/paths.js";
 import { configPaths, harnesses, packageRoot } from "../../core/config.js";
 import { check, type Fields } from "../../core/types.js";
@@ -40,13 +40,15 @@ export function location(event: Fields, target?: string) {
     }
   }
   const ordered = Array.from(dirs).sort(
-    (a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b),
+    (a, b) => a.split(sep).length - b.split(sep).length || a.localeCompare(b),
   );
   const rules = [
     ...["AGENTS.md", "GEMINI.md"].flatMap((file) => ordered.map((dir) => join(dir, file))),
     join(home, ".gemini/GEMINI.md"),
   ];
   function ordinary(write: boolean) {
+    // A lexical path cannot establish trusted-root membership through portable aliases.
+    if (process.platform !== "linux") return false;
     if (!dest || !target || target.includes("://") || /^~[^/]/.test(target)) return false;
     const { raw, real } = dest;
     try {

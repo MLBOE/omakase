@@ -4,14 +4,14 @@ Omakase gives a coding agent a second opinion before it acts. A separate model c
 
 | Host | What Omakase reviews | What happens next |
 | --- | --- | --- |
-| Antigravity CLI (agy) | Commands that bypass the sandbox, sensitive file operations and writes outside trusted roots. Ordinary reads and eligible local writes take a path shortcut. | The hook can block or ask. Native permission checks still apply after approval or deferral. |
+| Antigravity CLI (agy) | Commands that bypass the sandbox, sensitive file operations and writes outside trusted roots. On Linux, ordinary reads and eligible local writes take a path shortcut. | The hook can block or ask. Native permission checks still apply after approval or deferral. |
 | Pi | Recognized built-in calls delivered to the extension, including Bash, reads and writes. | Approval lets the tool proceed. An ask requires a fresh affirmative TUI or RPC response. Denials and review failures block. |
 
 **Choose a reviewer you trust with your data.** Requests can include command arguments, conversation excerpts, instructions, paths and file contents from outside the project. Models can make mistakes. Keep OS isolation, workspace trust and least-privilege credentials in place. Read [coverage and privacy](docs/security.md) before enabling either integration.
 
 ## Install and check once
 
-Use Linux with Node.js 22.21+ (within Node 22) or 24.5+. The tested combination is Linux x64, Node 22.22.0, agy 1.5.32 and Pi 1.10.0. Build a local tarball from a trusted source checkout. Keep each trial in its own prefix.
+Use Node.js 22.21+ (within Node 22) or 24.5+. Linux x64 is the reference host for agy 1.5.32 and Pi 1.10.0. macOS and Windows have a more limited [inspection path](docs/security.md#macos-and-windows). The shell examples below use POSIX syntax. Build a local tarball from a trusted source checkout. Keep each trial in its own prefix.
 
 ```sh
 npm ci --ignore-scripts
@@ -19,6 +19,16 @@ archive=$(npm pack --silent)
 prefix="$HOME/.local/share/omakase/trial"
 npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund "$PWD/$archive"
 package="$prefix/node_modules/@mlboe/omakase"
+```
+
+In Windows PowerShell, use a local drive, the native Node executable and the installed JavaScript entry point. Use forward slashes or escape backslashes in JSON paths.
+
+```powershell
+npm.cmd ci --ignore-scripts
+$archive = npm.cmd pack --silent
+$prefix = Join-Path $HOME ".local/share/omakase/trial"
+npm.cmd install --prefix $prefix --ignore-scripts --no-audit --no-fund (Resolve-Path $archive).Path
+$package = Join-Path $prefix "node_modules/@mlboe/omakase"
 ```
 
 After `@mlboe/omakase@0.1.0` is published, the registry equivalent is `npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund @mlboe/omakase@0.1.0`. Use the same `package` path as above. The release command for an authorized maintainer is `npm publish "$archive" --access public`.
@@ -30,7 +40,7 @@ node "$package/dist/integrations/agy/bin.js" --check-config agy
 node "$package/dist/integrations/agy/bin.js" --check-config pi
 ```
 
-Run the check for each host you use. It validates local settings, prompt assets and any named environment key or CA. Pi provider references are checked for syntax only. No request is sent.
+In PowerShell, use `node (Join-Path $package "dist/integrations/agy/bin.js") --check-config pi` or substitute `agy`. Run the check for each host you use. It validates local settings, prompt assets and any named environment key or CA. Pi provider references are checked for syntax only. No request is sent.
 
 ## Antigravity CLI
 
