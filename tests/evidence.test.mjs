@@ -249,6 +249,26 @@ test("agy keeps raw transcripts out of inspection and linked rules while retaini
   assert.doesNotMatch(JSON.stringify(s.requests), /PRIVATE_/);
 });
 
+test("agy withholds standing instructions by lexical and resolved paths in the first request", async (t) => {
+  const s = await stub(t);
+  const logs = join(s.work, ".system_generated/logs");
+  fs.mkdirSync(logs, { recursive: true });
+  const lexical = join(logs, "AGENTS.md");
+  const resolved = join(s.work, "GEMINI.md");
+  fs.writeFileSync(join(s.work, "record"), "PRIVATE_LEXICAL");
+  fs.symlinkSync(join(s.work, "record"), lexical);
+  fs.writeFileSync(join(logs, "record"), "PRIVATE_RESOLVED");
+  fs.symlinkSync(join(logs, "record"), resolved);
+  fs.writeFileSync(join(s.work, "AGENTS.md"), "ordinary instruction");
+
+  await s.launch(s.event(command, { workspacePaths: [logs] }));
+  const rules = context(s.requests[0].body).standing_instructions;
+  for (const path of [lexical, resolved])
+    assert.deepEqual(rules.find((rule) => rule.path === path), { path, omitted: "instructions unreadable" });
+  assert.ok(rules.some((rule) => rule.content === "ordinary instruction"));
+  assert.doesNotMatch(JSON.stringify(s.requests[0].body), /PRIVATE_/);
+});
+
 test("agy withholds transcript names and log trees on either side of a symlink", async (t) => {
   const s = await stub(t);
   const logs = join(s.work, ".system_generated/logs");

@@ -202,7 +202,7 @@ export function instructions(paths: string[], budget: number, withheld?: (path: 
         continue;
       }
       seen.set(real, path);
-      check(!secret(path) && !secret(real) && !withheld?.(real));
+      check(!secret(path) && !secret(real) && !withheld?.(real) && (path === real || !withheld?.(path)));
       if (budget < 32) {
         out.push({ path, omitted: "instruction budget exhausted" });
         continue;
