@@ -114,7 +114,7 @@ try {
   }
   for (const file of licenseFiles) assert.deepEqual(readFileSync(join(pkg, file)), readFileSync(file), file);
   assert.doesNotMatch(readFileSync(join(pkg, "NOTICE"), "utf8"), /Antigravity CLI reviewer text/);
-  assert.match(readFileSync(join(pkg, "NOTICE"), "utf8"), /OpenAI Codex\nCopyright\s+2025\s+OpenAI/);
+  assert.match(readFileSync(join(pkg, "NOTICE"), "utf8"), /OpenAI Codex\r?\nCopyright\s+2025\s+OpenAI/);
 
   for (const file of prompts) {
     const source = readFileSync(file);
