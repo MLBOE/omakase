@@ -160,11 +160,16 @@ try {
     renameSync(missing, installed);
   }
   console.log(`Verified ${prompts.length} installed prompt files, all presets and missing-asset rejection.`);
-  // Exercise the installed package with Pi's own loader in disposable global settings.
+  // Exercise installed agy routing and Pi's own loader in disposable settings.
   if (process.platform === "linux")
     execFileSync(
       process.execPath,
-      ["--test", "--test-name-pattern=^(native Pi|interactive Pi)", "tests/pi.smoke.mjs"],
+      [
+        "--test",
+        "--test-name-pattern=^(agy routes ordinary reads independently of an unresolved Pi method$|native Pi|interactive Pi)",
+        "tests/prompt-file.test.mjs",
+        "tests/pi.smoke.mjs",
+      ],
       {
         stdio: "inherit",
         env: {

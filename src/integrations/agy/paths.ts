@@ -52,17 +52,23 @@ export function location(event: Fields, target?: string) {
     if (!dest || !target || target.includes("://") || /^~[^/]/.test(target)) return false;
     const { raw, real } = dest;
     try {
-      const files = new Set(harnesses.flatMap(configPaths));
+      const configs = [...new Set(harnesses.flatMap(configPaths))].map((path) => paths(cwd, path));
       for (const harness of harnesses) {
+        let file: string | undefined;
         try {
-          const file = selectedConfig(harness)?.promptFile;
-          if (file) files.add(file);
+          file = selectedConfig(harness)?.promptFile;
         } catch (error) {
           // Invalid Pi settings must not redirect an ordinary agy action to a provider.
           if (harness === "agy" || !(error instanceof ConfigError)) throw error;
         }
+        if (!file) continue;
+        try {
+          configs.push(paths(cwd, file));
+        } catch (error) {
+          // An unresolved Pi method must not discard the other path exclusions.
+          if (harness === "agy") throw error;
+        }
       }
-      const configs = [...files].map((path) => paths(cwd, path));
       if (
         [raw, real].some(
           (p) =>

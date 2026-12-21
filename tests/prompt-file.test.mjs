@@ -83,3 +83,52 @@ test("explicit local prompt errors stop before transport without echo or fallbac
   assert.equal(s.requests.length, 0);
   assert.doesNotMatch(readFileSync(s.log, "utf8"), /sensitive|synthetic/);
 });
+
+test("agy routes ordinary reads independently of an unresolved Pi method", { skip: process.platform !== "linux" }, async (t) => {
+  const s = await stub(t);
+  delete s.env.OMAKASE_CONFIG;
+  const dir = join(s.home, ".config/omakase");
+  mkdirSync(dir, { recursive: true });
+  const agy = join(dir, "agy.json");
+  const pi = join(dir, "pi.json");
+  const agyMethod = join(dir, "agy-method.md");
+  const piMethod = join(dir, "pi-method.md");
+  const piLoop = join(dir, "pi-loop.md");
+  const agyConfig = { ...s.config, prompt: undefined, prompt_file: "agy-method.md" };
+  const piConfig = { provider: "openai-responses", pi_provider: "fixture", model: "fixture" };
+  writeFileSync(agy, JSON.stringify(agyConfig));
+  writeFileSync(agyMethod, "synthetic agy method");
+  writeFileSync(piMethod, "synthetic Pi method");
+  symlinkSync("pi-loop.md", piLoop);
+
+  const read = async (Path) =>
+    JSON.parse(await s.launch(s.event({ name: "read_file", args: { Path } }))).decision;
+  const check = (harness) => s.launch("", { args: ["--check-config", harness] });
+  assert.equal(await read("note"), "auto_approve");
+  assert.equal(s.audit().path, "file_fast");
+
+  writeFileSync(pi, JSON.stringify({ ...piConfig, prompt_file: "pi-loop.md" }));
+  assert.match(await check("agy"), /local file.*No request sent/);
+  await assert.rejects(check("pi"), { code: 1, stderr: /prompt_file/ });
+  assert.equal(s.requests.length, 0);
+  assert.equal(await read("note"), "auto_approve");
+  assert.equal(s.audit().path, "file_fast");
+  assert.equal(s.requests.length, 0);
+
+  const guarded = async (path) => {
+    const count = s.requests.length;
+    s.responses.push([verdict("deny")]);
+    assert.equal(await read(path), "deny", path);
+    assert.equal(s.audit().path, "model", path);
+    assert.equal(s.requests.length, count + 1, path);
+  };
+  for (const path of [agy, agyMethod, pi]) await guarded(path);
+  writeFileSync(pi, JSON.stringify({ ...piConfig, prompt_file: "pi-method.md" }));
+  assert.match(await check("pi"), /local file.*No request sent/);
+  await guarded(piMethod);
+
+  writeFileSync(agy, JSON.stringify({ ...agyConfig, prompt_file: "pi-loop.md" }));
+  assert.equal(await read("note"), "force_ask");
+  assert.equal(s.audit().configCode, "prompt_file");
+  assert.equal(s.requests.length, 4);
+});
