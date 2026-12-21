@@ -11,6 +11,7 @@ import {
   type ToolCallEvent,
 } from "@earendil-works/pi-coding-agent";
 
+import { ConfigError } from "../../core/config.js";
 import { chars, shorten } from "../../core/types.js";
 import { reviewPi, supportsBuiltin } from "./review.js";
 
@@ -121,13 +122,24 @@ export default function omakase(pi: ExtensionAPI) {
           startOmitted,
           gaps,
           rules: instructions,
-          privateDirs: [session.getSessionDir(), resolve(getAgentDir(), "sessions")],
+          privateDirs: [
+            session.getSessionDir(),
+            resolve(getAgentDir(), "sessions"),
+            resolve(getAgentDir(), "models.json"),
+            resolve(getAgentDir(), "auth.json"),
+          ],
         },
         signal,
+        ctx.modelRegistry,
       );
       if (signal.aborted) return block(ctx, "Cancelled.");
       if (result.kind === "failure")
-        return block(ctx, "Review unavailable or incomplete. Check reviewer configuration.");
+        return block(
+          ctx,
+          result.configCode
+            ? new ConfigError(result.configCode).message
+            : "Review unavailable or incomplete. Check reviewer configuration.",
+        );
       if (result.decision === "approve") return;
       if (result.decision === "deny") return block(ctx, "Reviewer denied permission.");
       if (!ctx.hasUI) return block(ctx, "Cannot obtain explicit confirmation.");

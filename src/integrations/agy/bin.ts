@@ -3,16 +3,26 @@
 // exit, even after emitting deny, causes the native host to ignore the hook.
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-if (process.argv.length === 3 && process.argv[2] === "--check-config") {
+if (process.argv[2] === "--check-config") {
   let explain = (_error: unknown) => "Reviewer configuration or prompt assets unavailable.";
   try {
     const { settings } = await import("../../settings.js");
-    const { ConfigError, prompts } = await import("../../core/config.js");
+    const { ConfigError, prompts, harnesses } = await import("../../core/config.js");
     explain = (error) =>
       error instanceof ConfigError ? error.message : "Reviewer configuration or prompt assets unavailable.";
-    const b = settings();
+    const selected = process.argv[3] ?? "agy";
+    const harness = harnesses.find((name) => name === selected);
+    if (!harness || process.argv.length > 4) {
+      console.error(`Usage: omakase --check-config [${harnesses.join("|")}]`);
+      process.exit(1);
+    }
+    const b = settings(harness);
     prompts(b.preset);
-    console.log(`Reviewer settings loaded (${b.wire}, ${b.preset}). No request sent.`);
+    if ("piProvider" in b)
+      console.log(
+        `Pi reviewer reference loaded (${b.wire}, ${b.preset}). Model, endpoint and credentials require Pi. No request sent.`,
+      );
+    else console.log(`Reviewer settings loaded (${b.wire}, ${b.preset}). No request sent.`);
   } catch (error) {
     console.error(explain(error));
     process.exitCode = 1;

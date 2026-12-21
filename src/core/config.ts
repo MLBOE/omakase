@@ -15,6 +15,9 @@ const setupMessages = {
   model: "Set a valid reviewer model ID.",
   api_key_env: "Set api_key_env to an environment variable name.",
   api_key: "Set the required reviewer key environment variable to a valid token.",
+  pi_provider: "Use pi_provider only in Pi with openai-responses and no endpoint or api_key_env.",
+  pi_model: "Select a Pi provider and model with an OpenAI Responses API base ending in /v1.",
+  pi_auth: "Pi could not supply a usable reviewer API key. Check the selected provider in Pi.",
   ca_cert: "Set the CA certificate path to a readable PEM certificate or bundle.",
   prompt: "Set prompt to default, gpt or claude.",
   prompt_assets: "Packaged reviewer prompt assets are missing or unreadable.",
@@ -60,6 +63,12 @@ export function prompts(preset: Preset) {
     final: asset("final"),
   };
 }
+function requireModel(model: unknown): asserts model is string {
+  requireSetting(typeof model === "string" && /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}$/.test(model), "model");
+}
+export function validKey(key: unknown): key is string {
+  return typeof key === "string" && /^[!-~]+$/.test(key);
+}
 export function backend(
   provider: string,
   model: string,
@@ -68,8 +77,8 @@ export function backend(
   preset: Preset,
   caPath?: string,
 ): Backend {
-  requireSetting(typeof key === "string" && key && /^[!-~]+$/.test(key), "api_key");
-  requireSetting(/^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}$/.test(model), "model");
+  requireSetting(validKey(key), "api_key");
+  requireModel(model);
   const direct = provider === "gemini";
   requireSetting(
     direct || provider === "genai" || provider === "openai" || provider === "openai-responses",
@@ -118,21 +127,37 @@ function readCA(path: string) {
     throw new ConfigError("ca_cert");
   }
 }
-export function configPath() {
-  const path = process.env.OMAKASE_CONFIG ?? join(homedir(), ".config/omakase/config.json");
-  requireSetting(isAbsolute(path) && !path.includes("\0"), "config_path");
-  return path;
+export const harnesses = ["agy", "pi"] as const;
+export type Harness = (typeof harnesses)[number];
+/** A validated reference. Only Pi can supply the destination and credentials at tool time. */
+export interface PiReference {
+  wire: "openai-responses";
+  piProvider: string;
+  model: string;
+  preset: Preset;
+  ca?: string;
 }
-export function configured(fallback: () => Backend): Backend {
-  const path = configPath();
-  let raw: string;
-  try {
-    raw = textFile(path, 16384);
-  } catch (e) {
-    if (process.env.OMAKASE_CONFIG === undefined && (e as NodeJS.ErrnoException).code === "ENOENT")
-      return fallback();
-    throw new ConfigError("config_read");
+export function configPaths(harness: Harness) {
+  const explicit = process.env.OMAKASE_CONFIG;
+  if (explicit !== undefined) {
+    requireSetting(isAbsolute(explicit) && !explicit.includes("\0"), "config_path");
+    return [explicit];
   }
+  const dir = join(homedir(), ".config/omakase");
+  return [join(dir, `${harness}.json`), join(dir, "config.json")];
+}
+export function configured(harness: Harness, fallback: () => Backend): Backend | PiReference {
+  let raw: string | undefined;
+  for (const path of configPaths(harness)) {
+    try {
+      raw = textFile(path, 16384);
+      break;
+    } catch (e) {
+      if (process.env.OMAKASE_CONFIG !== undefined || (e as NodeJS.ErrnoException).code !== "ENOENT")
+        throw new ConfigError("config_read");
+    }
+  }
+  if (raw === undefined) return fallback();
   let c: unknown;
   try {
     c = parse(raw);
@@ -142,16 +167,36 @@ export function configured(fallback: () => Backend): Backend {
   requireSetting(object(c), "config_json");
   requireSetting(
     Object.keys(c).every((k) =>
-      ["provider", "endpoint", "model", "api_key_env", "prompt", "ca_cert"].includes(k),
+      ["provider", "endpoint", "model", "api_key_env", "pi_provider", "prompt", "ca_cert"].includes(k),
     ),
     "config_field",
   );
   const { provider, endpoint, model, api_key_env: key, prompt = "default", ca_cert: ca } = c;
   requireSetting(typeof provider === "string", "provider");
   requireSetting(endpoint === undefined || typeof endpoint === "string", "endpoint");
-  requireSetting(typeof model === "string", "model");
-  requireSetting(typeof key === "string" && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(key), "api_key_env");
+  requireModel(model);
   requireSetting(prompt === "default" || prompt === "gpt" || prompt === "claude", "prompt");
   requireSetting(ca === undefined || (typeof ca === "string" && isAbsolute(ca)), "ca_cert");
+  if (c.pi_provider !== undefined) {
+    const piProvider = c.pi_provider;
+    requireSetting(
+      harness === "pi" &&
+        provider === "openai-responses" &&
+        key === undefined &&
+        endpoint === undefined &&
+        typeof piProvider === "string" &&
+        piProvider.trim() &&
+        piProvider.trim() === piProvider,
+      "pi_provider",
+    );
+    return {
+      wire: provider,
+      piProvider,
+      model,
+      preset: prompt,
+      ca: ca === undefined ? undefined : readCA(ca),
+    };
+  }
+  requireSetting(typeof key === "string" && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(key), "api_key_env");
   return backend(provider, model, process.env[key] ?? "", endpoint, prompt, ca);
 }

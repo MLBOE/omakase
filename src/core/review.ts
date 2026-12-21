@@ -86,7 +86,7 @@ export const receipt = (): Receipt => ({
  * Callers may cancel pending I/O when the host invocation ends. */
 export async function review(
   req: ReviewRequest,
-  resolve: () => Backend,
+  resolve: (abort: AbortSignal) => Backend | Promise<Backend>,
   deadline = performance.now() + 45000,
   signal?: AbortSignal,
 ): Promise<Outcome> {
@@ -97,7 +97,7 @@ export async function review(
   const abort = signal ? AbortSignal.any([signal, timer]) : timer;
   try {
     abort.throwIfAborted();
-    const b = resolve(),
+    const b = await resolve(abort),
       p = prompts(b.preset);
     r.promptDigest = p.promptDigest;
     r.policyDigest = p.policyDigest;

@@ -1,14 +1,14 @@
 // Run from a disposable installation with an empty HOME and the pinned Pi runtime (README).
-import { fixture } from "./support.mjs";
+import { envelope, fixture, verdict } from "./support.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { after, test } from "node:test";
+import { after, before, test } from "node:test";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import {
   createAgentSession,
@@ -30,6 +30,7 @@ writeFileSync(resolve(cwd, "AGENTS.md"), instructions);
 const transcript = resolve(cwd, "history.jsonl");
 writeFileSync(transcript, "PRIVATE_SESSION");
 const requests = [];
+const nativeRequests = [];
 let decision = "approve";
 let inspect;
 let onReview;
@@ -38,6 +39,10 @@ const server = createServer(async (req, res) => {
   req.setEncoding("utf8");
   for await (const chunk of req) data += chunk;
   requests.push(JSON.parse(data));
+  if (req.url === "/review/v1/responses") {
+    nativeRequests.push(req.headers.authorization === "Bearer synthetic-registry");
+    return res.end(JSON.stringify(envelope("openai-responses", [verdict(decision)])));
+  }
   onReview?.();
   if (decision === "timeout") return;
   if (decision === "malformed" || (decision === "partial" && requests.length === 2)) return res.end("{");
@@ -242,7 +247,9 @@ test("confirmation must be true, no UI override on denial or backend failure", a
   assert.equal((await write("deny")).isError, true);
   assert.equal((await write("invalid")).isError, true);
   delete process.env.OMAKASE_API_KEY;
-  assert.equal((await write("approve")).isError, true);
+  const missing = await write("approve");
+  assert.equal(missing.isError, true);
+  assert.match(missing.result.content[0].text, /key environment variable/);
   assert.equal(requests.length, 0);
   process.env.OMAKASE_API_KEY = "synthetic";
   assert.equal(prompts, 5);
@@ -277,7 +284,14 @@ test("long file ask shows a bounded preview and waits for fresh affirmative conf
   }
 });
 
-test("session files withheld from inspection and oversize input stopped locally", async () => {
+test("session files and Pi model settings withheld from inspection and oversize input stopped locally", async () => {
+  const modelsFile = resolve(getAgentDir(), "models.json");
+  writeFileSync(modelsFile, JSON.stringify({ providers: {}, marker: "PRIVATE_MODELS" }));
+  inspect = modelsFile;
+  await call("ls", {}, "deny");
+  assert.equal(requests.length, 2);
+  assert.doesNotMatch(JSON.stringify(requests), /PRIVATE_MODELS/);
+  assert.match(JSON.stringify(requests[1]), /withheld/);
   inspect = transcript;
   await call("ls", {}, "deny");
   assert.equal(requests.length, 2);
@@ -344,28 +358,109 @@ writeFileSync(
         }
     `,
 );
-test("CLI print blocks on stderr and RPC needs a confirmed extension UI response", async () => {
-  const cli = process.env.PI_CLI ?? resolve(import.meta.dirname, "../node_modules/.bin/pi");
-  const flags = [
-    "--no-extensions",
-    "--no-mcp",
-    "--no-skills",
-    "--no-prompt-templates",
-    "--no-session",
-    "-e",
-    path,
-    "-e",
-    model,
-    "--model",
-    "faux/faux-1",
-  ];
-  const options = {
-    cwd,
-    timeout: 15000,
-    maxBuffer: 1024 * 1024,
-    killSignal: "SIGKILL",
-    env: { ...process.env, PI_SKIP_VERSION_CHECK: "1" },
+// Exercise Pi's personal package list alongside an independently configured agent extension.
+const cli = process.env.PI_CLI ?? resolve(import.meta.dirname, "../node_modules/.bin/pi");
+const cliHome = resolve(cwd, "cli-home");
+const cliAgent = resolve(cliHome, ".pi/agent");
+mkdirSync(cliAgent, { recursive: true });
+const cliSettings = resolve(cliAgent, "settings.json");
+writeFileSync(
+  cliSettings,
+  JSON.stringify({
+    extensions: [model],
+    defaultProvider: "faux",
+    defaultModel: "faux-1",
+    defaultProjectTrust: "never",
+  }),
+);
+const cliOptions = {
+  cwd,
+  timeout: 15000,
+  maxBuffer: 1024 * 1024,
+  killSignal: "SIGKILL",
+  env: {
+    HOME: cliHome,
+    PATH: process.env.PATH,
+    PI_OFFLINE: "1",
+    PI_SKIP_VERSION_CHECK: "1",
+    OMAKASE_CONFIG: process.env.OMAKASE_CONFIG,
+    OMAKASE_API_KEY: "synthetic",
+  },
+};
+const runCli = (args, options = cliOptions) => promisify(execFile)(cli, args, options);
+before(() => runCli(["install", path]));
+after(async () => {
+  await runCli(["remove", path]);
+  const restored = JSON.parse(readFileSync(cliSettings, "utf8"));
+  assert.deepEqual(restored.packages ?? [], []);
+  assert.deepEqual(restored.extensions, [model]);
+});
+
+function configureNative(configured) {
+  const dir = resolve(cliHome, ".config/omakase");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    resolve(dir, "pi.json"),
+    JSON.stringify({
+      provider: "openai-responses",
+      model: "review-model",
+      pi_provider: "fixture-review",
+    }),
+  );
+  writeFileSync(
+    resolve(dir, "agy.json"),
+    JSON.stringify({ provider: "gemini", model: "fixture", api_key_env: "UNSET" }),
+  );
+  const provider = {
+    baseUrl: `${config.endpoint}/review/v1`,
+    api: "openai-responses",
+    models: [{ id: "review-model" }],
   };
+
+  writeFileSync(
+    resolve(cliAgent, "models.json"),
+    JSON.stringify({
+      providers: { "fixture-review": { ...provider, apiKey: configured ? "synthetic-registry" : undefined } },
+    }),
+  );
+}
+test("native Pi package registration uses a separate Responses reviewer for approve and deny", async () => {
+  const registered = JSON.parse(readFileSync(cliSettings, "utf8"));
+  assert.deepEqual(
+    registered.packages.map((source) => resolve(cliAgent, source)),
+    [path],
+  );
+  assert.deepEqual(registered.extensions, [model]);
+  for (const mode of ["unconfigured", "deny", "approve"]) {
+    configureNative(mode !== "unconfigured");
+    decision = mode;
+    requests.length = nativeRequests.length = 0;
+    const marker = `registered-${mode}`;
+    const job = runCli(["--model", "faux/faux-1", "-p", "Write a marker."], {
+      ...cliOptions,
+      env: { ...cliOptions.env, OMAKASE_CONFIG: undefined, MARKER: marker },
+    });
+    job.child.stdin.end();
+    const { stdout, stderr } = await job;
+    assert.doesNotMatch(stdout + stderr, /synthetic-registry/);
+    assert.equal(existsSync(resolve(cwd, marker)), mode === "approve");
+    if (mode === "unconfigured") {
+      assert.match(stderr, /Pi could not supply/);
+      assert.equal(requests.length, 0);
+    } else {
+      assert.deepEqual(nativeRequests, [true]);
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].model, "review-model");
+      assert.equal(JSON.parse(requests[0].input[0].content).action.args.Path, resolve(cwd, marker));
+      if (mode === "deny") assert.match(stderr, /Reviewer denied/);
+      else assert.equal(readFileSync(resolve(cwd, marker), "utf8"), "ok");
+    }
+  }
+});
+
+test("CLI print blocks on stderr and RPC needs a confirmed extension UI response", async () => {
+  const flags = ["--model", "faux/faux-1", "--no-session"];
+  const options = cliOptions;
   decision = "ask";
   const output = resolve(cwd, "rpc-output");
   requests.length = 0;
@@ -571,20 +666,24 @@ test("interactive Pi requires a fresh answer in the terminal", async () => {
     ["accept-pty", "\r"],
   ]) {
     requests.length = 0;
-    const args =
-      'stty rows 44 cols 160; exec "$PI_CLI" --no-session --no-extensions -e "$EXT" -e "$MODEL" --model faux/faux-1 --no-mcp --no-skills --no-themes --no-context-files --no-approve "Write the inert marker."';
+    // With two available providers, select the agent explicitly. Also exercise plain startup.
+    const native = marker === "accept-pty";
+    configureNative(true);
+    if (!native) unlinkSync(resolve(cliAgent, "models.json"));
+    const args = native
+      ? 'stty rows 44 cols 160; exec "$PI_CLI" --model faux/faux-1 "Write the inert marker."'
+      : 'stty rows 44 cols 160; exec "$PI_CLI" "Write the inert marker."';
     const child = execFile("/usr/bin/script", ["-qefc", args, "/dev/null"], {
       cwd,
       timeout: 15000,
       env: {
-        ...process.env,
+        ...cliOptions.env,
+        ...(native ? { OMAKASE_CONFIG: undefined, OMAKASE_API_KEY: undefined } : {}),
         SHELL: "/bin/sh",
         TERM: "xterm-256color",
         LANG: "C.UTF-8",
         MARKER: marker,
-        EXT: path,
-        MODEL: resolve(cwd, "synthetic.ts"),
-        PI_CLI: process.env.PI_CLI ?? resolve(import.meta.dirname, "../node_modules/.bin/pi"),
+        PI_CLI: cli,
       },
     });
     let text = "",
@@ -610,6 +709,7 @@ test("interactive Pi requires a fresh answer in the terminal", async () => {
     });
     await new Promise((ok) => child.on("close", ok));
     assert.ok(asked && finished);
+    assert.equal(requests[0].model, native ? "review-model" : undefined);
     assert.equal(requests.length, 1);
     assert.equal(existsSync(resolve(cwd, marker)), key === "\r");
   }

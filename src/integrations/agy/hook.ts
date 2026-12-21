@@ -73,7 +73,7 @@ export async function decide(event: unknown, deadline: number): Promise<Result> 
         standing_instructions: instructions(loc.rules, limits.instructions),
       }),
     },
-    settings,
+    () => settings(),
     deadline,
   );
   const decision = decisionFor(result, command || write);

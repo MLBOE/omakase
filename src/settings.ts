@@ -1,7 +1,16 @@
-import { backend, configured, ConfigError } from "./core/config.js";
+import {
+  backend,
+  configured,
+  ConfigError,
+  type Harness,
+  type Backend,
+  type PiReference,
+} from "./core/config.js";
 /** Shared launcher compatibility only. A present config replaces every legacy setting. */
-export function settings() {
-  return configured(() => {
+export function settings(): Backend;
+export function settings(harness: Harness): Backend | PiReference;
+export function settings(harness: Harness = "agy") {
+  return configured(harness, () => {
     const e = process.env,
       model = e.AGY_APPROVE_MODEL || "gemini-4-hydrogen";
     const gateway = e.AGY_LLM_GATEWAY_URL?.trim().replace(/\/+$/, "");

@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { paths, secret, under } from "../../core/paths.js";
-import { configPath, packageRoot } from "../../core/config.js";
+import { configPaths, harnesses, packageRoot } from "../../core/config.js";
 import { check, type Fields } from "../../core/types.js";
 export function location(event: Fields, target?: string) {
   const cwd = typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd();
@@ -50,15 +50,14 @@ export function location(event: Fields, target?: string) {
     if (!dest || !target || target.includes("://") || /^~[^/]/.test(target)) return false;
     const { raw, real } = dest;
     try {
-      const config = paths(cwd, configPath());
+      const configs = [...new Set(harnesses.flatMap(configPaths))].map((path) => paths(cwd, path));
       if (
         [raw, real].some(
           (p) =>
             secret(p) ||
             protectedPath.test(p) ||
             under(p, resolve(packageRoot)) ||
-            p === config.raw ||
-            p === config.real,
+            configs.some((config) => p === config.raw || p === config.real),
         )
       )
         return false;

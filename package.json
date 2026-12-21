@@ -58,5 +58,16 @@
     "@biomejs/biome": "2.6.11",
     "@types/node": "26.6.12",
     "typescript": "7.1.2"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MLBOE/omakase.git"
+  },
+  "homepage": "https://github.com/MLBOE/omakase#readme",
+  "bugs": {
+    "url": "https://github.com/MLBOE/omakase/issues"
   }
 }

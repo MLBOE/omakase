@@ -11,25 +11,26 @@ Omakase gives a coding agent a second opinion before it acts. A separate model c
 
 ## Install and check once
 
-Use Linux with Node.js 22.21+ (within Node 22) or 24.5+. The tested combination is Linux x64, Node 22.22.0, agy 1.5.32 and Pi 1.10.0. Build a local tarball from a trusted source checkout. No registry release is assumed.
+Use Linux with Node.js 22.21+ (within Node 22) or 24.5+. The tested combination is Linux x64, Node 22.22.0, agy 1.5.32 and Pi 1.10.0. Build a local tarball from a trusted source checkout. Keep each trial in its own prefix.
 
 ```sh
 npm ci --ignore-scripts
 archive=$(npm pack --silent)
-prefix="$HOME/.local/share/omakase"
+prefix="$HOME/.local/share/omakase/trial"
 npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund "$PWD/$archive"
 package="$prefix/node_modules/@mlboe/omakase"
 ```
 
-Create a regular UTF-8 file at `~/.config/omakase/config.json` using [config.example.json](config.example.json) as a template. Replace the example endpoint and model before saving. Set the named key through your secret manager in the environment that starts the host. If you already use a supported gateway environment, a config file is optional and overrides all legacy settings. See [configuration and prompts](docs/configuration.md).
+After `@mlboe/omakase@0.1.0` is published, the registry equivalent is `npm install --prefix "$prefix" --ignore-scripts --no-audit --no-fund @mlboe/omakase@0.1.0`. Use the same `package` path as above. The release command for an authorized maintainer is `npm publish "$archive" --access public`.
 
-For an OpenAI-compatible gateway, choose `"provider": "openai"` for Chat Completions or `"provider": "openai-responses"` for [stateless Responses](docs/configuration.md#openai-responses). Supply the gateway base URL without `/v1`. Both adapters use the selected protocol.
+Use [config.example.json](config.example.json) as a template for `~/.config/omakase/config.json`. Replace the placeholder endpoint and model and supply the named key in the host environment. To choose different reviewers, put complete files in `~/.config/omakase/agy.json` and `~/.config/omakase/pi.json`. An absolute `OMAKASE_CONFIG` overrides discovery. See [configuration and prompts](docs/configuration.md) for independent Gemini and Pi Responses examples, including Pi-managed credentials.
 
 ```sh
-node "$package/dist/integrations/agy/bin.js" --check-config
+node "$package/dist/integrations/agy/bin.js" --check-config agy
+node "$package/dist/integrations/agy/bin.js" --check-config pi
 ```
 
-A successful check loads the selected settings and prompt assets locally. It sends no request and cannot test credentials or model support.
+Run the check for each host you use. It validates local settings, prompt assets and any named environment key or CA. Pi provider references are checked for syntax only. No request is sent.
 
 ## Antigravity CLI
 
@@ -54,11 +55,15 @@ Restart agy and check `/hooks`. **The native host can fail open.** If the hook c
 
 ## Pi
 
-With Pi 1.10.0 and an agent model configured, load the installed package directory in the same shell.
+With Pi 1.10.0, register the installed directory as a personal [Pi package](https://docs.pi.dev/latest/packages). This preserves other extensions and applies to ordinary sessions using the same Pi agent directory.
 
 ```sh
-pi --no-extensions -e "$package"
+pi install "$package"
+pi list
+pi
 ```
+
+After registry publication, `pi install npm:@mlboe/omakase@0.1.0` is an alternative to the local registration. Choose one source. To retire it, run `pi remove "$package"` or `pi remove npm:@mlboe/omakase@0.1.0` with the original source, then restart Pi.
 
 Ask Pi to read a README. A built-in read goes through review even in the workspace. Print mode has no confirmation UI. Check tool errors and stderr because Pi can exit successfully after a blocked call. Load only trusted extensions. The package supplies a Pi extension and uses Pi's standard Bash executor with the reviewed prefix and configured shell.
 
