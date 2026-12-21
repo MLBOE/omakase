@@ -4,7 +4,7 @@ The host owns execution. Omakase sends evidence to a configured reviewer and nev
 
 ## Antigravity
 
-Omakase supplements [PreToolUse](https://antigravity.google/docs/hooks/). **Use Ask (ACP `default`) when relying on Omakase as the primary approver.** In agy 1.5.32, native Auto can assess an outside-sandbox command after hook `auto_approve`. If that assessment fails to complete, native `ask` takes precedence. The host may prompt or leave the command unexecuted. An explicit hook `deny` blocks the call. Ask retains ordinary [permission rules](https://antigravity.google/docs/permissions/) and other hooks, so approval still does not guarantee execution.
+Omakase supplements [PreToolUse](https://antigravity.google/docs/hooks/). **Use Ask (ACP `default`) when relying on Omakase as the primary approver.** In agy 1.5.32, native Auto can assess an outside-sandbox command after hook `auto_approve`. When agy merges the decisions, native `ask` takes precedence over hook `auto_approve`, including when the assessment fails to complete. The host may prompt or leave the command unexecuted. An explicit hook `deny` blocks the call. Ask retains ordinary [permission rules](https://antigravity.google/docs/permissions/) and other hooks, so approval still does not guarantee execution.
 
 In Orca 1.4.316 choose **Settings → Agents → Antigravity → Permissions → Ask for approval**. This sets the default for new Antigravity chats. A new local structured worker launched from a different agent uses the more restrictive of the parent's mode and the explicit target override when choosing between Ask and Auto. Same-agent workers inherit the parent mode. Check existing or reused sessions and remote launches separately.
 

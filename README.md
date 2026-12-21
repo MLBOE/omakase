@@ -44,7 +44,7 @@ In PowerShell, use `node (Join-Path $package "dist/integrations/agy/bin.js") --c
 
 ## Antigravity CLI
 
-Omakase is a supplementary [PreToolUse check](https://antigravity.google/docs/hooks/). **Choose Ask (ACP `default`) if you rely on Omakase as your primary approver.** In agy 1.5.32, native Auto can return `ask` when its outside-sandbox assessment fails to complete, overriding hook `auto_approve`. An explicit hook `deny` still blocks. Ask retains ordinary [host rules](https://antigravity.google/docs/permissions/) and other hooks.
+Omakase is a supplementary [PreToolUse check](https://antigravity.google/docs/hooks/). **Choose Ask (ACP `default`) if you rely on Omakase as your primary approver.** In agy 1.5.32, native Auto can override PreToolUse approval. When agy merges decisions, native `ask` takes precedence over hook `auto_approve`. This can happen when Auto cannot finish assessing an outside-sandbox command. An explicit hook `deny` still blocks. Ask retains ordinary [host rules](https://antigravity.google/docs/permissions/) and other hooks.
 
 In Orca 1.4.316, use **Settings → Agents → Antigravity → Permissions → Ask for approval** for new chats. Check the effective mode in the new session. See [worker inheritance and limits](docs/security.md#antigravity) for local cross-agent launches.
 

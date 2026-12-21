@@ -113,7 +113,7 @@ try {
     assert.ok(!excluded.has(blob), file);
   }
   for (const file of licenseFiles) assert.deepEqual(readFileSync(join(pkg, file)), readFileSync(file), file);
-  assert.match(readFileSync(join(pkg, "NOTICE"), "utf8"), /Antigravity/);
+  assert.doesNotMatch(readFileSync(join(pkg, "NOTICE"), "utf8"), /Antigravity CLI reviewer text/);
   assert.match(readFileSync(join(pkg, "NOTICE"), "utf8"), /OpenAI Codex\nCopyright\s+2025\s+OpenAI/);
 
   for (const file of prompts) {
