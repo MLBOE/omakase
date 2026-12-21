@@ -97,7 +97,8 @@ export function inspect(req: ReviewRequest, cwd: string, proposals: Map<string, 
     if (path.startsWith("proposed://")) throw new EvidenceError("invalid_request");
     const { raw, real } = paths(cwd, path);
     if (process.platform !== "linux" && !under(real, cwd)) throw new EvidenceError("withheld");
-    if (secret(raw) || secret(real) || req.withheld?.(real)) throw new EvidenceError("withheld");
+    if (secret(raw) || secret(real) || req.withheld?.(real) || (raw !== real && req.withheld?.(raw)))
+      throw new EvidenceError("withheld");
     path = real;
   }
   if (call.name === "list_dir") {

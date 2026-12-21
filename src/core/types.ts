@@ -32,7 +32,7 @@ export interface Limits {
 export interface ReviewRequest {
   action: Action;
   evidence: (limits: Limits) => Evidence;
-  /** Resolved paths withheld in addition to credential-like names. */
+  /** Inspection checks both resolved and distinct lexical paths for host exclusions. */
   withheld?: (path: string) => boolean;
 }
 export interface Receipt {

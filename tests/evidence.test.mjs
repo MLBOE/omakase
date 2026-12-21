@@ -248,3 +248,30 @@ test("agy keeps raw transcripts out of inspection and linked rules while retaini
   assert.equal(results.at(-1).content, "safe fixture");
   assert.doesNotMatch(JSON.stringify(s.requests), /PRIVATE_/);
 });
+
+test("agy withholds transcript names and log trees on either side of a symlink", async (t) => {
+  const s = await stub(t);
+  const logs = join(s.work, ".system_generated/logs");
+  const store = join(s.work, "store");
+  fs.mkdirSync(dirname(logs));
+  fs.mkdirSync(store);
+  fs.writeFileSync(join(store, "record"), "PRIVATE_RECORD");
+  fs.writeFileSync(join(store, "transcript.jsonl"), "PRIVATE_HISTORY");
+  fs.symlinkSync(store, logs);
+  fs.symlinkSync("store/record", join(s.work, "transcript_full.jsonl"));
+  fs.symlinkSync("store/transcript.jsonl", join(s.work, "history"));
+  fs.symlinkSync("note", join(s.work, "ordinary.jsonl"));
+  s.responses.push([
+    view("transcript_full.jsonl"),
+    view("history"),
+    view(join(logs, "record")),
+    { name: "list_dir", args: { Path: logs } },
+    view("ordinary.jsonl"),
+  ]);
+  await s.launch(s.event());
+  const results = s.requests[1].body.contents.at(-1).parts.map((part) => part.functionResponse.response);
+  assert.equal(results.length, 5);
+  for (const row of results.slice(0, -1)) assert.equal(row.error, "Requested evidence was withheld.");
+  assert.equal(results.at(-1).content, "blue");
+  assert.doesNotMatch(JSON.stringify(s.requests), /PRIVATE_/);
+});
