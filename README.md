@@ -44,6 +44,10 @@ In PowerShell, use `node (Join-Path $package "dist/integrations/agy/bin.js") --c
 
 ## Antigravity CLI
 
+Omakase is a supplementary [PreToolUse check](https://antigravity.google/docs/hooks/). **Choose Ask (ACP `default`) if you rely on Omakase as your primary approver.** In agy 1.5.32, native Auto can return `ask` when its outside-sandbox assessment fails to complete, overriding hook `auto_approve`. An explicit hook `deny` still blocks. Ask retains ordinary [host rules](https://antigravity.google/docs/permissions/) and other hooks.
+
+In Orca 1.4.316, use **Settings → Agents → Antigravity → Permissions → Ask for approval** for new chats. Check the effective mode in the new session. See [worker inheritance and limits](docs/security.md#antigravity) for local cross-agent launches.
+
 Merge this entry into `~/.gemini/config/hooks.json`, preserving your other hooks. Replace both example paths with the absolute paths from `command -v node` and `printf '%s\n' "$package"`. Use a stable installation outside your project. Keep that exact Node executable available when upgrading your runtime. Keep the **60-second host timeout** for the 45-second review.
 
 ```json
@@ -65,7 +69,7 @@ Restart agy and check `/hooks`. **The native host can fail open.** If the hook c
 
 ## Pi
 
-With Pi 1.10.0, register the installed directory as a personal [Pi package](https://docs.pi.dev/latest/packages). This preserves other extensions and applies to ordinary sessions using the same Pi agent directory.
+With Pi 1.10.0, register the installed directory as a personal [Pi package](https://docs.pi.dev/latest/packages). This loads the [extension](https://docs.pi.dev/latest/extensions) in-process, globally for ordinary sessions using that Pi agent directory. Other extensions remain registered.
 
 ```sh
 pi install "$package"
@@ -75,6 +79,6 @@ pi
 
 After registry publication, `pi install npm:@mlboe/omakase@0.1.0` is an alternative to the local registration. Choose one source. To retire it, run `pi remove "$package"` or `pi remove npm:@mlboe/omakase@0.1.0` with the original source, then restart Pi.
 
-Ask Pi to read a README. A built-in read goes through review even in the workspace. Print mode has no confirmation UI. Check tool errors and stderr because Pi can exit successfully after a blocked call. Load only trusted extensions. The package supplies a Pi extension and uses Pi's standard Bash executor with the reviewed prefix and configured shell.
+Ask Pi to read a README. A built-in read goes through review even in the workspace. Print mode has no confirmation UI. Check tool errors and stderr because Pi can exit successfully after a blocked call. Load only trusted extensions. For Bash, Pi's executor receives the exact command including any configured prefix and the same shell selection reviewed for this call. An ask requires fresh confirmation of that specific proposal.
 
 For upgrades, see [cutover and rollback](docs/operations.md). For development, see [architecture and isolated verification](docs/development.md).

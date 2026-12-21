@@ -64,7 +64,8 @@ export function prompts(preset: Preset) {
     } catch {
       throw new ConfigError("prompt_file");
     }
-  } else if (preset !== "default") method = asset(preset);
+  } else if (preset === "gpt" || preset === "claude") method = asset(preset);
+  else requireSetting(preset === "default", "prompt");
   const system = `${method + policy + asset("inspection")}\n${asset("environment")}`;
   return {
     system,

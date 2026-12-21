@@ -14,3 +14,17 @@ Upstream sources at b3c82d40669160fdb88c5fe5143876f7998520bc:
 https://github.com/openai/codex/blob/b3c82d40669160fdb88c5fe5143876f7998520bc/NOTICE
 https://github.com/openai/codex/blob/b3c82d40669160fdb88c5fe5143876f7998520bc/codex-rs/prompts/templates/guardian/policy.md
 https://github.com/openai/codex/blob/b3c82d40669160fdb88c5fe5143876f7998520bc/codex-rs/prompts/templates/guardian/policy_template.md
+
+Antigravity CLI reviewer text
+The following shipped passages match lines in the agy reference recorded
+at Git commit 8625048f4f7b538bcdf864aa43fd1c8787df9390, prompts/agy.md
+(blob 5d35931c4de02b71b4dac1bce53f651f43d15e7c). Examples of exact lines
+in the shipped files and corresponding reference lines are listed below.
+
+prompts/inspection.md 14-18, 35-38, 40-44 match 77-81, 98-101, 103-107
+prompts/nudge.md 1-4 match 124-127
+prompts/mixed.md 1 matches 132
+prompts/final.md 1-5 match 136-140
+
+The reference label and overlap do not verify authorship, upstream version
+or permission to redistribute these passages. No such permission is claimed.

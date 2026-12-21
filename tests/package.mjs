@@ -1,5 +1,6 @@
 // Run after the clean build. Reuse dist for both pack commands without running prepack again.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
@@ -29,12 +30,17 @@ try {
     assert.equal(entries.length, 1);
     return entries[0];
   };
-  const prompts = readdirSync("prompts", { recursive: true, withFileTypes: true })
+  // The npm allowlist is the inventory. Reject stray source files even if npm would omit them.
+  const prompts = JSON.parse(readFileSync("package.json", "utf8")).files.filter((file) =>
+    file.startsWith("prompts/"),
+  );
+  const sourcePrompts = readdirSync("prompts", { recursive: true, withFileTypes: true })
     .filter((entry) => !entry.isDirectory())
     .map((entry) => {
       assert.ok(entry.isFile());
       return join(entry.parentPath, entry.name).replaceAll("\\", "/");
     });
+  assert.deepEqual(sourcePrompts.sort(), prompts.sort());
   const licenseFiles = ["LICENSE", "LICENSE-APACHE", "NOTICE"];
   const expectedFiles = [
     ...prompts,
@@ -56,7 +62,8 @@ try {
     listing.trim().split(/\r?\n/).sort(),
     expectedFiles.map((name) => `package/${name}`),
   );
-  console.log(`Dry run and tarball agree on ${expectedFiles.length} published files.`);
+  const sha = createHash("sha256").update(readFileSync(join(scratch, archive.filename))).digest("hex");
+  console.log(`Dry run and tarball agree on ${expectedFiles.length} published files. SHA-256 ${sha}`);
 
   const install = join(scratch, "install");
   npm(
@@ -93,7 +100,20 @@ try {
   for (const entry of Object.values(manifest.exports))
     assert.ok(expectedFiles.includes(entry.slice(2)), entry);
 
+  // Git blob IDs of the four inputs at 8625048f, including the former claude.md collision.
+  const excluded = new Set([
+    "5d35931c4de02b71b4dac1bce53f651f43d15e7c",
+    "9d40a5aceaaae2b6253569499b35945a1995f2bd",
+    "db4b114fd3f68c8f78435bfd35a109a7a8f6ddff",
+    "a0c5ed2e32849d0fa3ffef637caa90e85c630d5b",
+  ]);
+  for (const file of expectedFiles) {
+    const bytes = readFileSync(join(pkg, file));
+    const blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+    assert.ok(!excluded.has(blob), file);
+  }
   for (const file of licenseFiles) assert.deepEqual(readFileSync(join(pkg, file)), readFileSync(file), file);
+  assert.match(readFileSync(join(pkg, "NOTICE"), "utf8"), /Antigravity/);
   assert.match(readFileSync(join(pkg, "NOTICE"), "utf8"), /OpenAI Codex\nCopyright\s+2025\s+OpenAI/);
 
   for (const file of prompts) {
@@ -143,10 +163,14 @@ try {
   assert.throws(checkLocal, /prompt_file/);
   const digests = JSON.parse(readFileSync("tests/fixtures/prompt-digests.json", "utf8"));
   const probe = `
+    import assert from "node:assert/strict";
     import { prompts } from "./install/node_modules/@mlboe/omakase/dist/core/config.js";
     import { createHash } from "node:crypto";
     const digest = (text) => createHash("sha256").update(text).digest("hex");
     const hashes = {};
+    for (const unsupported of ["agy", "codex_policy", "codex_template"]) {
+      assert.throws(() => prompts(unsupported), { setupCode: "prompt" });
+    }
     for (const name of ["default", "gpt", "claude"]) {
       const prompt = prompts(name);
       hashes[name] = digest(prompt.system);
