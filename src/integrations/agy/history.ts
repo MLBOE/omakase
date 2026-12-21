@@ -1,5 +1,5 @@
 import { dirname, join, basename, sep } from "node:path";
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { read } from "../../core/paths.js";
 import { parse, utf8, object, chars, shorten, type Fields, type Limits } from "../../core/types.js";
@@ -12,15 +12,26 @@ interface RecordEntry extends Fields {
   tool_calls?: Fields[];
 }
 
-function transcript(path: string) {
+// Host history is a source of curated evidence only. Protect nonstandard transcript
+// paths too, including resolved symlinks and Linux hard links to a known transcript.
+function privatePath(path: string) {
+  return process.platform === "linux" ? path : path.normalize("NFC").toLowerCase();
+}
+function fileId(path: string) {
+  if (process.platform !== "linux") return;
+  const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  return st && `${st.dev}:${st.ino}`;
+}
+function transcript(path: string, withheld: Set<string>) {
   const records: RecordEntry[] = [];
   let gaps = false;
+  if (path) withheld.add(privatePath(path));
   try {
-    const { data, partial } = read(
-      process.platform === "linux" ? realpathSync.native(path) : path,
-      4194304,
-      true,
-    );
+    const real = process.platform === "linux" ? realpathSync.native(path) : path;
+    withheld.add(privatePath(real));
+    const id = fileId(real);
+    if (id) withheld.add(id);
+    const { data, partial } = read(real, 4194304, true);
     const boundary = data.indexOf(10);
     let start = partial ? (boundary < 0 ? data.length : boundary + 1) : 0;
     while (start < data.length) {
@@ -170,8 +181,9 @@ function steps(records: RecordEntry[], name: string, args: Fields) {
   return { actions, prose };
 }
 export function history(event: Fields, name: string, args: Fields) {
+  const privateFiles = new Set<string>();
   const path = String(event.transcriptPath ?? ""),
-    { records, startOmitted, gaps } = transcript(path);
+    { records, startOmitted, gaps } = transcript(path, privateFiles);
   const { actions, prose } = steps(records, name, args);
   const delegated = !records.some((r) => r.type === "USER_INPUT");
   const first = records[0];
@@ -195,7 +207,7 @@ export function history(event: Fields, name: string, args: Fields) {
     id !== event.conversationId &&
     basename(own) === event.conversationId &&
     path.endsWith(sep + join(".system_generated", "logs", "transcript_full.jsonl"))
-      ? transcript(join(dirname(own), id, ".system_generated/logs/transcript_full.jsonl"))
+      ? transcript(join(dirname(own), id, ".system_generated/logs/transcript_full.jsonl"), privateFiles)
       : undefined;
   // Never reintroduce a relayed or delegated turn through the unlabelled fallback.
   const fallback =
@@ -204,7 +216,15 @@ export function history(event: Fields, name: string, args: Fields) {
       : undefined;
   const localTurns = fallback ? [{ index: -1, text: fallback }] : genuineTurns(records);
   const rootTurns = root && genuineTurns(root.records);
-  return (limits: Limits) => {
+  function withheld(candidate: string) {
+    if (/(^|[\\/])transcript(_full)?\.jsonl$/i.test(candidate)) return true;
+    if (/(^|[\\/])\.system_generated[\\/]logs([\\/]|$)/i.test(candidate)) return true;
+    if (!privateFiles.size) return false;
+    if (privateFiles.has(privatePath(candidate))) return true;
+    const id = fileId(candidate);
+    return id !== undefined && privateFiles.has(id);
+  }
+  function evidence(limits: Limits) {
     const user = selectTurns(localTurns, limits.user);
     const parent = rootTurns && selectTurns(rootTurns, limits.user);
     const recent: unknown[] = [],
@@ -252,5 +272,6 @@ export function history(event: Fields, name: string, args: Fields) {
             : "complete"
         : undefined,
     };
-  };
+  }
+  return { evidence, withheld };
 }

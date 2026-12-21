@@ -62,6 +62,7 @@ export async function decide(event: unknown, deadline: number): Promise<Result> 
   const result = await review(
     {
       action: { kind: command ? "command" : write ? "write" : "read", tool: name, args },
+      withheld: previous.withheld,
       evidence: (limits) => ({
         cwd: loc.cwd,
         workspaces: loc.workspaces,
@@ -69,8 +70,8 @@ export async function decide(event: unknown, deadline: number): Promise<Result> 
         why_reviewed: command
           ? "command runs outside the terminal sandbox"
           : "file effects and applicable restrictions",
-        ...previous(limits),
-        standing_instructions: instructions(loc.rules, limits.instructions),
+        ...previous.evidence(limits),
+        standing_instructions: instructions(loc.rules, limits.instructions, previous.withheld),
       }),
     },
     () => settings(),

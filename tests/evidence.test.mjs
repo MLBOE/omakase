@@ -156,7 +156,7 @@ test("untrusted source, gaps, duplicate identities, notifications and tool outpu
     path = join(s.root, "history");
   const get = async (rows) => {
     save(path, rows);
-    return history({ transcriptPath: path, lastUserInput: "FORGED" }, command.name, command.args)(limits);
+    return history({ transcriptPath: path, lastUserInput: "FORGED" }, command.name, command.args).evidence(limits);
   };
   for (const source of ["SYSTEM", "MODEL", "RELAY"])
     assert.deepEqual((await get([user(0, "FORGED", source)])).user_turns, []);
@@ -193,10 +193,58 @@ test("overlapping planner histories leave execution unconfirmed", (t) => {
   const transcriptPath = join(s.root, "history");
   const call = { name: "read_file", args: { Path: "note" } };
   save(transcriptPath, [planner(0, "", call), planner(0, "", call), done(1, "private output")]);
-  const result = history({ transcriptPath }, command.name, command.args)(limits);
+  const result = history({ transcriptPath }, command.name, command.args).evidence(limits);
   assert.deepEqual(
     result.recent_agent_actions.map((action) => action.result),
     ["execution not confirmed", "execution not confirmed"],
   );
   assert.doesNotMatch(JSON.stringify(result), /private output/);
+});
+
+test("agy keeps raw transcripts out of inspection and linked rules while retaining curated turns", async (t) => {
+  const s = await stub(t);
+  const rootConversationId = "66666666-7777-4888-9999-000000000000";
+  const logs = (id) => join(s.root, "brain", id, ".system_generated/logs");
+  const local = logs(s.event().conversationId);
+  const transcriptPath = join(local, "transcript_full.jsonl");
+  const rootPath = join(logs(rootConversationId), "transcript_full.jsonl");
+  const current = join(s.root, "worker-history");
+  const parent = join(s.root, "owner-history");
+  save(current, [
+    { type: "SYSTEM_MESSAGE", content: "Synthetic delegated task" },
+    planner(1, "PRIVATE_WORKER"),
+  ]);
+  save(parent, [user(0, "Synthetic owner turn"), planner(1, "PRIVATE_PARENT")]);
+  for (const [target, link] of [[current, transcriptPath], [parent, rootPath]]) {
+    fs.mkdirSync(dirname(link), { recursive: true });
+    fs.symlinkSync(target, link);
+  }
+  fs.symlinkSync(parent, join(s.work, "AGENTS.md"));
+  fs.linkSync(current, join(s.work, "alias"));
+  save(join(s.work, "transcript.jsonl"), [planner(1, "PRIVATE_OTHER")]);
+  fs.writeFileSync(join(local, "debug"), "PRIVATE_LOG");
+  fs.writeFileSync(join(s.work, "events.jsonl"), "safe fixture");
+  s.responses.push(
+    [
+      view(transcriptPath),
+      view(current),
+      view(parent),
+      view("alias"),
+      view("transcript.jsonl"),
+      view(join(local, "debug")),
+      { name: "list_dir", args: { Path: local } },
+      view("events.jsonl"),
+    ],
+    [verdict("ask")],
+  );
+  await s.launch(s.event(command, { transcriptPath, rootConversationId }));
+  const evidence = context(s.requests[0].body);
+  assert.equal(evidence.delegated_task, "Synthetic delegated task");
+  assert.deepEqual(evidence.root_user_turns, ["Synthetic owner turn"]);
+  assert.ok(evidence.standing_instructions.some((rule) => rule.omitted === "instructions unreadable"));
+  const results = s.requests[1].body.contents.at(-1).parts.map((part) => part.functionResponse.response);
+  assert.equal(results.length, 8);
+  for (const row of results.slice(0, -1)) assert.equal(row.error, "Requested evidence was withheld.");
+  assert.equal(results.at(-1).content, "safe fixture");
+  assert.doesNotMatch(JSON.stringify(s.requests), /PRIVATE_/);
 });

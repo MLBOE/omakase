@@ -14,6 +14,8 @@ The model can approve, ask or deny. The adapter returns `auto_approve`, `force_a
 
 The adapter reads at most the last 4 MiB of transcript. It selects genuine user turns and recent tool arguments with completion status, excluding unconfirmed siblings of the current proposal. A nearby whole assistant message may identify what a reply refers to. It cannot authorize work. Agent-relayed tasks are distinguished from retained root owner turns. Partial or missing roots leave restrictions unknown. Overlapping or incomplete histories may leave execution unconfirmed.
 
+Model-directed inspection and standing-instruction reads withhold the resolved current and consulted root transcripts, including known Linux hard-link aliases. They also exclude paths named `transcript.jsonl` or `transcript_full.jsonl` and the `.system_generated/logs` tree. Other project JSONL files and ordinary artifacts remain eligible for inspection. These exclusions do not filter the proposed arguments or recognize copied text.
+
 Instructions are discovered on resolved workspace, cwd and target ancestor chains. Project `AGENTS.md` files receive budget first, then `GEMINI.md`, then the global `~/.gemini/GEMINI.md`. Linked files are deduplicated by resolved path. Unreadable or omitted sources are marked. Scripts can reach other paths whose rules need separate inspection.
 
 ## Pi
