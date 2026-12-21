@@ -1,0 +1,16 @@
+Omakase
+Copyright 2026 Yuge Zhang
+
+Omakase-original material is licensed under the MIT License (LICENSE).
+The marked passages in prompts/gpt.md include excerpts and adaptations from
+OpenAI Codex Guardian under the Apache License, Version 2.0 (LICENSE-APACHE).
+
+Applicable attribution from the upstream NOTICE:
+
+OpenAI Codex
+Copyright 2025 OpenAI
+
+Upstream sources at b3c82d40669160fdb88c5fe5143876f7998520bc:
+https://github.com/openai/codex/blob/b3c82d40669160fdb88c5fe5143876f7998520bc/NOTICE
+https://github.com/openai/codex/blob/b3c82d40669160fdb88c5fe5143876f7998520bc/codex-rs/prompts/templates/guardian/policy.md
+https://github.com/openai/codex/blob/b3c82d40669160fdb88c5fe5143876f7998520bc/codex-rs/prompts/templates/guardian/policy_template.md

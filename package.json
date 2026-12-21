@@ -2,7 +2,7 @@
   "name": "@mlboe/omakase",
   "version": "0.1.0",
   "description": "Policy review of coding agent tool calls for Antigravity CLI and Pi",
-  "license": "MIT",
+  "license": "(MIT AND Apache-2.0)",
   "type": "module",
   "engines": {
     "node": "^22.21.0 || >=24.5.0"
@@ -27,7 +27,9 @@
     "dist/**/*.js",
     "prompts/*.md",
     "config.example.json",
-    "docs/*.md"
+    "docs/*.md",
+    "LICENSE-APACHE",
+    "NOTICE"
   ],
   "scripts": {
     "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json",

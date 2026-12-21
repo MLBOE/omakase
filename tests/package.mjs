@@ -35,13 +35,14 @@ try {
       assert.ok(entry.isFile());
       return join(entry.parentPath, entry.name).replaceAll("\\", "/");
     });
+  const licenseFiles = ["LICENSE", "LICENSE-APACHE", "NOTICE"];
   const expectedFiles = [
     ...prompts,
+    ...licenseFiles,
     ...globSync([
       "dist/**/*.js",
       "docs/*.md",
       "config.example.json",
-      "LICENSE",
       "package.json",
       "README.md",
     ]).map((name) => name.replaceAll("\\", "/")),
@@ -76,6 +77,7 @@ try {
   const manifest = JSON.parse(readFileSync(join(pkg, "package.json"), "utf8"));
   assert.equal(manifest.name, "@mlboe/omakase");
   assert.equal(manifest.version, archive.version);
+  assert.equal(manifest.license, "(MIT AND Apache-2.0)");
   assert.deepEqual(manifest.engines, { node: "^22.21.0 || >=24.5.0" });
   assert.equal(manifest.os, undefined);
   assert.equal(manifest.publishConfig.access, "public");
@@ -90,6 +92,9 @@ try {
   assert.deepEqual(manifest.pi, { extensions: [manifest.exports["./pi"]] });
   for (const entry of Object.values(manifest.exports))
     assert.ok(expectedFiles.includes(entry.slice(2)), entry);
+
+  for (const file of licenseFiles) assert.deepEqual(readFileSync(join(pkg, file)), readFileSync(file), file);
+  assert.match(readFileSync(join(pkg, "NOTICE"), "utf8"), /OpenAI Codex\nCopyright\s+2025\s+OpenAI/);
 
   for (const file of prompts) {
     const source = readFileSync(file);
