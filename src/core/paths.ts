@@ -197,12 +197,12 @@ export function instructions(paths: string[], budget: number, withheld?: (path: 
     try {
       if (!fs.lstatSync(path, { throwIfNoEntry: false })) continue;
       const real = process.platform === "linux" ? fs.realpathSync.native(path) : path;
+      check(!secret(path) && !secret(real) && !withheld?.(real) && (path === real || !withheld?.(path)));
       if (seen.has(real)) {
         out.push({ path, same_file_as: seen.get(real) });
         continue;
       }
       seen.set(real, path);
-      check(!secret(path) && !secret(real) && !withheld?.(real) && (path === real || !withheld?.(path)));
       if (budget < 32) {
         out.push({ path, omitted: "instruction budget exhausted" });
         continue;

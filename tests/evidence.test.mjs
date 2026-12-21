@@ -269,6 +269,25 @@ test("agy withholds standing instructions by lexical and resolved paths in the f
   assert.doesNotMatch(JSON.stringify(s.requests[0].body), /PRIVATE_/);
 });
 
+test("agy deduplicates only permitted standing instructions in the first request", async (t) => {
+  const s = await stub(t);
+  const logs = join(s.work, ".system_generated/logs");
+  fs.mkdirSync(logs, { recursive: true });
+  const permitted = join(s.work, "GEMINI.md");
+  const first = join(logs, "AGENTS.md");
+  const last = join(logs, "GEMINI.md");
+  fs.writeFileSync(permitted, "ordinary instruction");
+  fs.symlinkSync(permitted, first);
+  fs.symlinkSync(permitted, last);
+
+  await s.launch(s.event(command, { workspacePaths: [logs] }));
+  const rules = context(s.requests[0].body).standing_instructions;
+  assert.deepEqual(rules.map((rule) => rule.path), [first, permitted, last]);
+  assert.deepEqual(rules[0], { path: first, omitted: "instructions unreadable" });
+  assert.equal(rules[1].content, "ordinary instruction");
+  assert.deepEqual(rules[2], { path: last, omitted: "instructions unreadable" });
+});
+
 test("agy withholds transcript names and log trees on either side of a symlink", async (t) => {
   const s = await stub(t);
   const logs = join(s.work, ".system_generated/logs");
