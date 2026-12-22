@@ -159,12 +159,11 @@ try {
       env: { ...options.env, OMAKASE_CONFIG: custom },
     });
   assert.match(checkLocal(), /local file.*No request sent/);
-  rmSync(method);
-  assert.throws(checkLocal, /prompt_file/);
   const digests = JSON.parse(readFileSync("tests/fixtures/prompt-digests.json", "utf8"));
   const probe = `
     import assert from "node:assert/strict";
     import { prompts } from "./install/node_modules/@mlboe/omakase/dist/core/config.js";
+    import { settings } from "./install/node_modules/@mlboe/omakase/dist/settings.js";
     import { createHash } from "node:crypto";
     const digest = (text) => createHash("sha256").update(text).digest("hex");
     const hashes = {};
@@ -176,10 +175,18 @@ try {
       hashes[name] = digest(prompt.system);
       for (const part of ["nudge", "mixed", "final"]) hashes[part] = digest(prompt[part]);
     }
+    const shared = prompts("default");
+    const local = prompts(settings().preset);
+    assert.equal(local.system, "synthetic\\n" + shared.system);
+    for (const key of ["policyDigest", "nudge", "mixed", "final"]) assert.equal(local[key], shared[key]);
     console.log(JSON.stringify(hashes));
   `;
   const resolvePrompts = () =>
-    execFileSync(process.execPath, ["--input-type=module", "--eval", probe], { ...options, stdio: "pipe" });
+    execFileSync(process.execPath, ["--input-type=module", "--eval", probe], {
+      ...options,
+      env: { ...options.env, OMAKASE_CONFIG: custom },
+      stdio: "pipe",
+    });
   assert.deepEqual(JSON.parse(resolvePrompts()), digests);
   for (const file of prompts) {
     const installed = join(pkg, file);
@@ -188,7 +195,9 @@ try {
     assert.throws(resolvePrompts, /prompt assets/, file);
     renameSync(missing, installed);
   }
-  console.log(`Verified ${prompts.length} installed prompt files, all presets and missing-asset rejection.`);
+  rmSync(method);
+  assert.throws(checkLocal, /prompt_file/);
+  console.log(`Verified ${prompts.length} installed prompt files, all presets, local method and missing-asset rejection.`);
   // Exercise installed agy routing and Pi's own loader in disposable settings.
   if (process.platform === "linux")
     execFileSync(

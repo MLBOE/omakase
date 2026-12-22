@@ -20,7 +20,10 @@ for (const preset of ["default", "gpt", "claude"]) {
     assert.match(p.system, /only the specific action/);
     assert.match(p.system, /APPROVE genuine requested external effects/);
     assert.match(p.system, /file_read_error/);
-    if (preset === "gpt") assert.match(p.system, /trace the input through any transformation/);
+    if (preset === "gpt") {
+      assert.match(p.system, /trace the input through any transformation/);
+      assert.doesNotMatch(p.system, /<!--|Codex Guardian|See NOTICE/);
+    }
     if (preset === "claude") assert.match(p.system, /Challenge the strongest concern/);
     for (const key of ["mixed", "nudge", "final"]) assert.equal(hash(p[key]), digests[key]);
     for (const clause of [
@@ -226,7 +229,7 @@ test("packaged prompts can be hard-linked without relaxing config or inspection"
   fs.cpSync("dist", join(pkg, "dist"), { recursive: true });
   fs.cpSync("prompts", join(pkg, "prompts"), { recursive: true });
   fs.writeFileSync(join(pkg, "package.json"), '{"type":"module"}\n');
-  fs.linkSync(join(pkg, "prompts/policy.md"), join(s.root, "stored-policy"));
+  fs.linkSync(join(pkg, "prompts/shared/policy.md"), join(s.root, "stored-policy"));
   const script = join(pkg, "dist/integrations/agy/bin.js");
   assert.match(await s.launch("", { script, args: ["--check-config"] }), /No request sent/);
   assert.equal(s.requests.length, 0);
@@ -389,7 +392,7 @@ test("invalid prompt bytes and absent assets fail without provider traffic", asy
   fs.cpSync(resolve("dist"), join(s.root, "dist"), { recursive: true });
   fs.cpSync(resolve("prompts"), join(s.root, "prompts"), { recursive: true });
   const script = join(s.root, "dist/integrations/agy/bin.js");
-  const path = join(s.root, "prompts/policy.md");
+  const path = join(s.root, "prompts/shared/policy.md");
   for (const data of [Buffer.from([255]), " ", null]) {
     if (data === null) fs.unlinkSync(path);
     else fs.writeFileSync(path, data);

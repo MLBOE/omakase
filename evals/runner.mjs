@@ -49,7 +49,7 @@ export function attest(manifest, path, q) {
     model = q.model;
   }
   check(model === manifest.model && hash(system) === manifest.promptDigest);
-  const policy = fs.readFileSync(join(packageRoot, "prompts/policy.md"), "utf8");
+  const policy = fs.readFileSync(join(packageRoot, "prompts/shared/policy.md"), "utf8");
   check(system.includes(policy) && hash(policy) === manifest.policyDigest);
   return {
     model,

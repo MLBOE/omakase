@@ -2,15 +2,16 @@ Omakase
 Copyright 2026 Yuge Zhang
 
 Omakase-original material is licensed under the MIT License (LICENSE).
-The marked passages in prompts/gpt.md include excerpts and adaptations from
-OpenAI Codex Guardian under the Apache License, Version 2.0 (LICENSE-APACHE).
+Two sentences in prompts/methods/gpt-checklist.md match OpenAI Codex Guardian policy.md (lines 18 and 22). The version-control and missing-evidence checks have conceptual parallels in policy.md (line 50) and policy_template.md (lines 47 and 51).
 
-Applicable attribution from the upstream NOTICE:
+For the two exact matches, this package retains the public Codex project credit and Apache License, Version 2.0 (LICENSE-APACHE).
+
+Credit as printed in the public Codex NOTICE
 
 OpenAI Codex
 Copyright 2025 OpenAI
 
-Upstream sources at b3c82d40669160fdb88c5fe5143876f7998520bc:
+Public comparison files at b3c82d40669160fdb88c5fe5143876f7998520bc
 https://github.com/openai/codex/blob/b3c82d40669160fdb88c5fe5143876f7998520bc/NOTICE
 https://github.com/openai/codex/blob/b3c82d40669160fdb88c5fe5143876f7998520bc/codex-rs/prompts/templates/guardian/policy.md
 https://github.com/openai/codex/blob/b3c82d40669160fdb88c5fe5143876f7998520bc/codex-rs/prompts/templates/guardian/policy_template.md

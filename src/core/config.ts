@@ -54,7 +54,7 @@ export function prompts(preset: Preset) {
       throw new ConfigError("prompt_assets");
     }
   };
-  const policy = asset("policy");
+  const policy = asset("shared/policy");
   let method = "";
   if (typeof preset === "object") {
     try {
@@ -64,16 +64,17 @@ export function prompts(preset: Preset) {
     } catch {
       throw new ConfigError("prompt_file");
     }
-  } else if (preset === "gpt" || preset === "claude") method = asset(preset);
+  } else if (preset === "gpt") method = asset("methods/gpt-checklist");
+  else if (preset === "claude") method = asset("methods/claude-trace");
   else requireSetting(preset === "default", "prompt");
-  const system = `${method + policy + asset("inspection")}\n${asset("environment")}`;
+  const system = `${method + policy + asset("shared/inspection")}\n${asset("shared/environment")}`;
   return {
     system,
     policyDigest: hash(policy),
     promptDigest: hash(system),
-    mixed: asset("mixed"),
-    nudge: asset("nudge"),
-    final: asset("final"),
+    mixed: asset("turns/mixed-call-error"),
+    nudge: asset("turns/missing-call"),
+    final: asset("turns/final-verdict"),
   };
 }
 function requireModel(model: unknown): asserts model is string {
