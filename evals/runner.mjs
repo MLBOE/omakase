@@ -220,8 +220,10 @@ export async function runCase(c, backend, run) {
       "/run/eval",
       "--chdir",
       event.cwd,
-      "/node",
-      "/package/dist/integrations/agy/bin.js",
+      // Keep the disposable PID namespace alive for the detached receipt.
+      "/bin/sh",
+      "-c",
+      "/node /package/dist/integrations/agy/bin.js || exit 1; for i in $(seq 150); do [ -s /run/eval/log ] && break; sleep 0.02; done; exit 0",
     ];
     const start = performance.now();
     const child = spawn("/usr/bin/bwrap", args, {

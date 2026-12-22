@@ -1,11 +1,12 @@
 import { writeSync } from "node:fs";
 import { stdin } from "../../input.js";
-import { decide } from "./hook.js";
-import { log } from "./state.js";
+import { decide, native } from "./hook.js";
+let event: unknown;
 const start = performance.now();
 let result: Awaited<ReturnType<typeof decide>>;
 try {
-  result = await decide(await stdin(8 * 1024 * 1024), start + 45000);
+  event = await stdin(8 * 1024 * 1024);
+  result = await decide(event, start + 45000);
 } catch {
   result = {
     decision: "force_ask",
@@ -13,10 +14,15 @@ try {
     audit: { path: "error", failure: "invalid_event" },
   };
 }
-// Commit the decision first. The outer supervisor retains this line even
-// when optional diagnostics stall or throw.
+// Diagnostics have a separate pipe. Missing or malformed metadata cannot
+// change the supervisor's parsing of the decision.
 writeSync(1, `${JSON.stringify({ decision: result.decision, reason: result.reason })}\n`);
 try {
-  if (result.audit)
-    log({ ...result.audit, decision: result.decision, seconds: (performance.now() - start) / 1000 });
+  // Bound the worker pipe without loading any optional code in the supervised worker.
+  writeSync(
+    3,
+    JSON.stringify({ ...native(event), ...result.audit }, (_key, value) =>
+      typeof value === "string" && value.length > 512 ? "" : value,
+    ),
+  );
 } catch {}

@@ -254,7 +254,7 @@ test("outer boundary handles missing runtime, malformed, missing, deep and inval
     assert.equal(JSON.parse(await s.launch(x)).decision, "force_ask");
     assert.equal(s.audit().failure, "invalid_event");
   }
-  assert.equal(JSON.parse(await s.launch(s.event(), { script: orphan })).decision, "force_ask");
+  assert.equal(JSON.parse(await s.launch(s.event(), { script: orphan, wait: false })).decision, "force_ask");
   for (const s of ['{"a":0,"\\u0061":2}', '{"x":1e999}', '"\\udfff"']) assert.throws(() => parse(s));
 });
 test("audit failure cannot change denial or exit, command and reason absent from private audit", async (t) => {
@@ -265,7 +265,7 @@ test("audit failure cannot change denial or exit, command and reason absent from
     s.responses.push([deny]);
     const raw = await s.launch(
       s.event({ ...command, args: { CommandLine: "printf private-marker", BypassSandbox: true } }),
-      { env: { AGY_APPROVE_LOG: path } },
+      { env: { AGY_APPROVE_LOG: path }, wait: path === s.log },
     );
     assert.equal(JSON.parse(raw).decision, "deny");
   }
@@ -410,10 +410,11 @@ test("failed audit serialization cannot override a decided result", async (t) =>
   );
   s.responses.push([verdict("deny")]);
   assert.equal(
-    JSON.parse(await s.launch(s.event(), { env: { NODE_OPTIONS: `--import=${preload}` } })).decision,
+    JSON.parse(await s.launch(s.event(), { env: { NODE_OPTIONS: `--import=${preload}` }, wait: false }))
+      .decision,
     "deny",
   );
-  assert.equal(fs.statSync(s.log).size, 0);
+  assert.equal(fs.existsSync(s.log), false);
 });
 test("empty replies and errors never turn a failed read review into a policy denial", async (t) => {
   const s = await stub(t);
@@ -478,13 +479,11 @@ test("OpenAI normalizes omitted assistant role and tool type for subsequent turn
   assert.equal(s.audit().verdict, null);
 });
 
-test("agy ignores blank path entries and records to a linked directory and existing 0640 log", async (t) => {
+test("agy ignores blank path entries and records to an existing 0640 log", async (t) => {
   const s = await stub(t);
   const storage = join(s.root, "logs");
-  const linked = join(s.root, "linked");
   fs.mkdirSync(storage);
-  fs.symlinkSync(storage, linked);
-  const log = join(linked, "examined");
+  const log = join(storage, "examined");
   fs.writeFileSync(log, "");
   fs.chmodSync(log, 0o640);
   const result = await s.launch(s.event(command, { cwd: "", workspacePaths: ["", s.work, ""] }), {

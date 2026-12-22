@@ -1,7 +1,7 @@
 import { dirname, join, basename, sep } from "node:path";
 import { lstatSync, realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { read } from "../../core/paths.js";
+import { isAuditPath, read } from "../../core/paths.js";
 import { parse, utf8, object, chars, shorten, type Fields, type Limits } from "../../core/types.js";
 import { selectTurns } from "../../core/turns.js";
 
@@ -27,7 +27,9 @@ function transcript(path: string, withheld: Set<string>) {
   let gaps = false;
   if (path) withheld.add(privatePath(path));
   try {
+    if (isAuditPath(path)) throw Error();
     const real = process.platform === "linux" ? realpathSync.native(path) : path;
+    if (real !== path && isAuditPath(real)) throw Error();
     withheld.add(privatePath(real));
     const id = fileId(real);
     if (id) withheld.add(id);

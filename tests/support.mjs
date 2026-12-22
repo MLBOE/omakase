@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { setTimeout as pause } from "node:timers/promises";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import assert from "node:assert/strict";
@@ -60,6 +61,14 @@ export function envelope(wire, calls, turn = 1) {
     ],
   };
 }
+export async function eventually(check) {
+  for (let i = 0; i < 200; i++) {
+    if (check()) return;
+    await pause(15);
+  }
+  assert.fail("Timed out waiting for audit evidence");
+}
+
 export function sandbox(t) {
   const root = fs.mkdtempSync(join(fs.realpathSync.native(tmpdir()), "omakase-test-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -82,6 +91,11 @@ export function sandbox(t) {
     FIXTURE: "synthetic",
   };
   async function launch(input, options = {}) {
+    const target = options.env?.OMAKASE_LOG || options.env?.AGY_APPROVE_LOG || env.AGY_APPROVE_LOG;
+    const size = () => fs.statSync(target, { throwIfNoEntry: false })?.size ?? 0;
+    const wait =
+      process.platform === "linux" && options.wait !== false && !options.args && options.script !== piFixture;
+    const before = wait && size();
     const job = promisify(execFile)(process.execPath, [options.script ?? hook, ...(options.args ?? [])], {
       cwd: work,
       env: { ...env, ...options.env },
@@ -91,6 +105,7 @@ export function sandbox(t) {
     job.child.stdin.end(typeof input === "string" || Buffer.isBuffer(input) ? input : JSON.stringify(input));
     const { stdout, stderr } = await job;
     assert.equal(stderr, "");
+    if (wait) await eventually(() => size() > before);
     return stdout;
   }
   const event = (toolCall = command, extra = {}) => ({

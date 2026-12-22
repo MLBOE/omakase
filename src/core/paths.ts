@@ -3,6 +3,23 @@ import { resolve, dirname, join, isAbsolute, sep, parse as parsePath } from "nod
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 import { check, utf8, shorten, chars } from "./types.js";
+const auditOverride = () => process.env.OMAKASE_LOG || process.env.AGY_APPROVE_LOG;
+const stateLog = (directory: string) =>
+  join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), directory, "decisions.jsonl");
+
+/** Lexical only. Append requires a canonical absolute destination so exclusions
+ * never need to probe an unrelated (possibly stalled) mount. */
+export function auditPath() {
+  if (process.platform !== "linux") return;
+  const file = auditOverride() || stateLog("omakase");
+  if (isAbsolute(file) && resolve(file) === file) return file;
+}
+
+// Preserve the former default's exclusions without reading it or routing appends to it.
+export function isAuditPath(path: string) {
+  return path === auditPath() || (process.platform === "linux" && path === stateLog("agy-approve-for-me"));
+}
+
 const knownSecret =
   /(^|[/~])\.ssh(\/|$)|id_(rsa|dsa|ecdsa|ed25519)|\.aws\/|\.gnupg|\.netrc|\.git-credentials|\.pgpass|(^|\/)\.env(\.|$)|\.env$|\/etc\/(shadow|gshadow|sudoers)|\.kube\/config|\.docker\/config|\.config\/(gh|gcloud|rclone)\/|(^|\/)\.(npmrc|pypirc)$|(^|\/)auth\.json$|(^|\/)(logins\.json|key[34]\.db)$|\.pem$|\.key$|\.password-store|_history$|^\/proc\/(\d+|self|thread-self)\/|login data/i;
 const credentialWord =
@@ -10,6 +27,7 @@ const credentialWord =
 const sourceFile =
   /\.(?:[cm]?[jt]sx?|py|rb|erb|go|rs|[ch]|cpp|cc|hpp|cs|java|kt|swift|php|lua|sh|html|css|vue|svelte)$/i;
 export function secret(path: string) {
+  if (isAuditPath(path)) return true;
   if (process.platform === "win32") path = path.replaceAll("\\", "/");
   return knownSecret.test(path) || (!sourceFile.test(path) && credentialWord.test(path));
 }
@@ -170,7 +188,20 @@ function readSnapshot(fd: number, size: number, limit: number, tail = false) {
   return { data, partial: size > limit };
 }
 export function read(path: string, limit: number, tail = false) {
-  return opened(path, false, (fd, info) => readSnapshot(fd, info.size, limit, tail));
+  return opened(path, false, (fd, info) => {
+    // The writer refuses multiple links. Withhold a later hard-link alias
+    // by recognizing our row prefix on the already-open evidence descriptor.
+    if (info.nlink > 1) {
+      const head = readSnapshot(fd, info.size, 256).data.toString();
+      if (
+        /^\{"time":"[^"]+",(?:"id":"[\da-f-]{36}","event":"(decision|observation)","host":"(agy|pi)"|"tool":"\w+",.*"path":"(?:file_fast|error|model)"|"path":"error","failure":"invalid_event")/.test(
+          head,
+        )
+      )
+        throw new EvidenceError("withheld");
+    }
+    return readSnapshot(fd, info.size, limit, tail);
+  });
 }
 export function textFile(path: string, limit: number) {
   const { data, partial } = read(path, limit);

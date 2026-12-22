@@ -1,9 +1,10 @@
 import { review } from "../../core/review.js";
 import { settings } from "../../settings.js";
 import { instructions } from "../../core/paths.js";
-import { object, check, type Fields, type Outcome, shorten } from "../../core/types.js";
+import { object, check, type Outcome, shorten } from "../../core/types.js";
 import { location } from "./paths.js";
-import { history, uuid } from "./history.js";
+import type { Audit } from "../../core/audit.js";
+import { history } from "./history.js";
 const writes = new Set([
   "write_file",
   "edit_file",
@@ -12,17 +13,33 @@ const writes = new Set([
   "replace_file_content",
   "multi_replace_file_content",
 ]);
-type Decision = "force_ask" | "allow" | "auto_approve" | "deny";
+export type Decision = "force_ask" | "allow" | "auto_approve" | "deny";
 interface Result {
   decision: Decision;
   reason: string;
-  audit?: Fields;
+  audit: Audit;
 }
 export function decisionFor(result: Outcome, mutating: boolean): Decision {
   if (result.kind === "failure")
     return mutating && (result.inspectionStarted || result.failure === "empty-pair") ? "deny" : "force_ask";
   return ({ approve: "auto_approve", ask: "force_ask", deny: "deny" } as const)[result.decision];
 }
+export function native(event: unknown) {
+  if (!object(event)) return {};
+  const call = object(event.toolCall) ? event.toolCall : {};
+  const name = call.name;
+  const tool =
+    typeof name === "string" && (writes.has(name) || name === "run_command" || name === "read_file")
+      ? name
+      : undefined;
+  return {
+    tool,
+    session: typeof event.conversationId === "string" ? event.conversationId : undefined,
+    step: typeof event.stepIdx === "number" ? event.stepIdx : undefined,
+    call: typeof call.id === "string" ? call.id : undefined,
+  };
+}
+
 export async function decide(event: unknown, deadline: number): Promise<Result> {
   check(object(event) && object(event.toolCall));
   const { name, args: input } = event.toolCall;
@@ -30,11 +47,11 @@ export async function decide(event: unknown, deadline: number): Promise<Result> 
   const command = name === "run_command",
     write = writes.has(name);
   if (!command && !write && name !== "read_file")
-    return { decision: "allow", reason: "Outside review scope." };
+    return { audit: { path: "defer" }, decision: "allow", reason: "Outside review scope." };
   if (command) {
     check(typeof input.CommandLine === "string" && input.CommandLine);
     if (input.BypassSandbox == null || input.BypassSandbox === false)
-      return { decision: "allow", reason: "Sandbox policy applies." };
+      return { audit: { path: "defer" }, decision: "allow", reason: "Sandbox policy applies." };
   }
   const target = command ? undefined : (input.Path ?? input.TargetFile);
   check(
@@ -42,19 +59,11 @@ export async function decide(event: unknown, deadline: number): Promise<Result> 
       (typeof target === "string" && target && (!("TargetFile" in input) || target === input.TargetFile)),
   );
   const loc = location(event, target as string | undefined);
-  const audit = {
-    tool: name,
-    conversation:
-      typeof event.conversationId === "string" && uuid.test(event.conversationId)
-        ? event.conversationId
-        : undefined,
-    step: Number.isSafeInteger(event.stepIdx) ? event.stepIdx : undefined,
-  };
   if (!command && loc.ordinary(write))
     return {
       decision: "auto_approve",
       reason: "Ordinary file. Main agent must follow applicable instructions.",
-      audit: { ...audit, path: "file_fast", attempts: 0 },
+      audit: { path: "file_fast" },
     };
   const previous = history(event, name, input);
   const args = { ...input };
@@ -85,35 +94,5 @@ export async function decide(event: unknown, deadline: number): Promise<Result> 
       : decision === "deny"
         ? "Technical stop. Review incomplete. Retry with narrower scope."
         : "Review unavailable. Fresh permission required.";
-  const {
-    attempts,
-    requestBytes,
-    inspectionBytes,
-    inspectionStarted,
-    calls,
-    promptDigest,
-    policyDigest,
-    httpStatus,
-    configCode,
-  } = result;
-  return {
-    decision,
-    reason,
-    audit: {
-      ...audit,
-      path: result.kind === "verdict" ? "model" : "error",
-      attempts,
-      requestBytes,
-      inspectionBytes,
-      inspectionStarted,
-      calls,
-      promptDigest,
-      policyDigest,
-      httpStatus,
-      configCode,
-      verdict: result.kind === "verdict" ? result.decision : null,
-      failure: result.kind === "failure" ? result.failure : undefined,
-      technical_stop: result.kind === "failure" && decision === "deny",
-    },
-  };
+  return { decision, reason, audit: { outcome: result } };
 }

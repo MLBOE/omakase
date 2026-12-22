@@ -1,10 +1,20 @@
 // Run from a disposable installation with an empty HOME and the pinned Pi runtime (README).
-import { envelope, fixture, verdict } from "./support.mjs";
+import { createHash } from "node:crypto";
+import { eventually, envelope, fixture, sandbox, verdict } from "./support.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
@@ -22,6 +32,21 @@ import {
 
 assert.equal(VERSION, "1.10.0");
 const cwd = mkdtempSync(resolve(tmpdir(), "omakase-work-"));
+const audit = process.env.TEST_AUDIT ?? resolve(cwd, "audit");
+process.env.OMAKASE_LOG = audit;
+const rows = (file = audit) =>
+  existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).map(JSON.parse) : [];
+async function receipt(callId) {
+  const hash = createHash("sha256").update(callId).digest("hex");
+  const decisions = () => rows().filter((r) => r.toolCallHash === hash);
+  await eventually(() => decisions().length);
+  const [row] = decisions();
+  const observed = () => rows().filter((r) => r.id === row.id && r.event === "observation");
+  await eventually(() => observed().length);
+  assert.equal(decisions().length, 1);
+  assert.equal(observed().length, 1);
+  return [row, observed()[0]];
+}
 process.env.PI_CODING_AGENT_DIR = resolve(cwd, "agent");
 process.env.OMAKASE_CONFIG = resolve(cwd, "config.json");
 process.env.OMAKASE_API_KEY = "synthetic";
@@ -51,7 +76,11 @@ const server = createServer(async (req, res) => {
     ? { name: "view_file", args: { Path: inspect } }
     : {
         name: "submit_verdict",
-        args: { decision, reason: "Synthetic verdict.", file_read_error: false },
+        args: {
+          decision,
+          reason: "Missing user authorization for printf private-marker > /private/path",
+          file_read_error: false,
+        },
       };
   inspect = undefined;
   res.end(JSON.stringify({ candidates: [{ content: { role: "model", parts: [{ functionCall: fn }] } }] }));
@@ -113,6 +142,50 @@ async function call(tool, args, verdict, source = "interactive", prompt = "Revie
 }
 const context = () => JSON.parse(requests[0].contents[0].parts[0].text);
 
+test("validation failure cannot claim another pending call's observation", async (t) => {
+  const leaf = history.getLeafId();
+  t.after(() => history.branch(leaf));
+  decision = "approve";
+  for (const duplicate of [true, false]) {
+    const good = fauxToolCall("ls", {});
+    const bad = fauxToolCall("ls", { limit: "invalid" }, duplicate ? { id: good.id } : {});
+    const control = fauxToolCall("ls", {});
+    const ends = [];
+    const unsubscribe = session.subscribe((event) => {
+      if (event.type === "tool_execution_end") ends.push(event);
+    });
+    requests.length = 0;
+    try {
+      faux.setResponses([fauxAssistantMessage([good, bad, control]), fauxAssistantMessage("done")]);
+      await session.prompt("List the fixture.");
+    } finally {
+      unsubscribe();
+    }
+    assert.equal(requests.length, 2);
+    assert.equal(ends.length, 3);
+    assert.equal(ends[0].isError, true);
+    assert.equal(ends[0].durationMs, undefined);
+    assert.ok(ends.slice(1).every((e) => !e.isError && e.durationMs !== undefined));
+    await receipt(control.id);
+    const goodHash = createHash("sha256").update(good.id).digest("hex");
+    await eventually(() => rows().some((r) => r.toolCallHash === goodHash));
+    const match = rows().filter((r) => r.toolCallHash === goodHash);
+    assert.equal(match.length, 1);
+    const [row] = match;
+    assert.equal(row.verdict, "approve");
+    if (duplicate) {
+      assert.equal(
+        rows().some((r) => r.event === "observation" && r.id === row.id),
+        false,
+      );
+    } else {
+      const [, observed] = await receipt(good.id);
+      assert.equal(observed.isError, false);
+      assert.equal(observed.durationMs, ends.find((e) => e.toolCallId === good.id).durationMs);
+    }
+  }
+});
+
 test("real bash preflight and active live input only", async () => {
   const leaf = history.getLeafId();
   faux.setResponses([fauxAssistantMessage("done")]);
@@ -121,6 +194,10 @@ test("real bash preflight and active live input only", async () => {
   const result = await call("bash", { command: "printf approved" }, "approve");
   assert.equal(result.isError, false);
   assert.equal(result.result.content[0].text, "approved");
+  const [row, observation] = await receipt(result.toolCallId);
+  assert.equal(row.conversation, history.getSessionId());
+  assert.deepEqual([row.host, row.tool, row.verdict, row.decision], ["pi", "bash", "approve", "proceed"]);
+  assert.deepEqual([observation.source, observation.isError], ["bash", false]);
   assert.equal(context().containment, "unsandboxed");
   assert.ok(!("BypassSandbox" in context().action.args));
   assert.equal(context().action.args.CommandLine, "printf approved");
@@ -251,12 +328,29 @@ test("confirmation must be true, no UI override on denial or backend failure", a
   assert.equal((await write("invalid")).isError, true);
   delete process.env.OMAKASE_API_KEY;
   const missing = await write("approve");
+  const [failure, observation] = await receipt(missing.toolCallId);
+  assert.deepEqual([failure.verdict, failure.failure, failure.decision], [null, "config", "block"]);
+  assert.equal(observation.durationMs, undefined);
   assert.equal(missing.isError, true);
   assert.match(missing.result.content[0].text, /key environment variable/);
   assert.equal(requests.length, 0);
   process.env.OMAKASE_API_KEY = "synthetic";
   assert.equal(prompts, 5);
   session.extensionRunner.setUIContext(undefined);
+});
+
+test("unwritable audit cannot affect approval or denial", async () => {
+  process.env.OMAKASE_LOG = cwd;
+  try {
+    for (const verdict of ["approve", "deny"]) {
+      const path = `unwritable-${verdict}`;
+      const result = await call("write", { path, content: "inert" }, verdict);
+      assert.equal(result.isError, verdict === "deny");
+      assert.equal(existsSync(resolve(cwd, path)), verdict === "approve");
+    }
+  } finally {
+    process.env.OMAKASE_LOG = audit;
+  }
 });
 
 test("long file ask shows a bounded preview and waits for fresh affirmative confirmation", async () => {
@@ -278,7 +372,7 @@ test("long file ask shows a bounded preview and waits for fresh affirmative conf
   assert.equal(readFileSync(target, "utf8"), content);
   assert.equal(seen.length, 2);
   for (const message of seen) {
-    assert.match(message, /Synthetic verdict/);
+    assert.match(message, /Missing user authorization/);
     assert.match(message, /Preview shortened/);
     assert.match(message, /preview-write/);
     assert.match(message, /begin/);
@@ -290,6 +384,9 @@ test("long file ask shows a bounded preview and waits for fresh affirmative conf
 test("session files and Pi model settings withheld from inspection and oversize input stopped locally", async () => {
   const modelsFile = resolve(getAgentDir(), "models.json");
   writeFileSync(modelsFile, JSON.stringify({ providers: {}, marker: "PRIVATE_MODELS" }));
+  inspect = audit;
+  await call("ls", {}, "deny");
+  assert.match(JSON.stringify(requests[1]), /withheld/);
   inspect = modelsFile;
   await call("ls", {}, "deny");
   assert.equal(requests.length, 2);
@@ -387,6 +484,7 @@ const cliOptions = {
     PI_OFFLINE: "1",
     PI_SKIP_VERSION_CHECK: "1",
     OMAKASE_CONFIG: process.env.OMAKASE_CONFIG,
+    OMAKASE_LOG: audit,
     OMAKASE_API_KEY: "synthetic",
   },
 };
@@ -461,6 +559,52 @@ test("native Pi package registration uses a separate Responses reviewer for appr
   }
 });
 
+test("native Pi and the agy hook share Omakase defaults and explicit overrides", async (t) => {
+  const s = sandbox(t);
+  const homeState = resolve(cliHome, ".local/state");
+  const state = resolve(cliHome, "state");
+  const legacy = resolve(cliHome, "legacy.jsonl");
+  const shared = resolve(cliHome, "shared.jsonl");
+  const override = resolve(cliHome, "override.jsonl");
+  const old = Buffer.from('{"decision":"allow"}\n');
+  const histories = [homeState, state].map((root) => {
+    const dir = resolve(root, "agy-approve-for-me");
+    mkdirSync(dir, { recursive: true });
+    const file = resolve(dir, "decisions.jsonl");
+    writeFileSync(file, old, { mode: 0o600 });
+    return file;
+  });
+  decision = "ask";
+  const destinations = [
+    [undefined, undefined, undefined, resolve(homeState, "omakase/decisions.jsonl")],
+    [state, undefined, undefined, resolve(state, "omakase/decisions.jsonl")],
+    [undefined, undefined, override, override],
+    [state, legacy, undefined, legacy],
+    [state, legacy, shared, shared],
+  ];
+  for (const [XDG_STATE_HOME, AGY_APPROVE_LOG, OMAKASE_LOG, file] of destinations) {
+    const env = { ...cliOptions.env, XDG_STATE_HOME, AGY_APPROVE_LOG, OMAKASE_LOG };
+    const job = runCli(["--model", "faux/faux-1", "--no-session", "-p", "Write a marker."], {
+      ...cliOptions,
+      env,
+    });
+    job.child.stdin.end();
+    const [{ stderr }, hook] = await Promise.all([job, s.launch(s.event(), { env, wait: false })]);
+    assert.equal(JSON.parse(hook).decision, "force_ask");
+    assert.match(stderr, /Cannot obtain explicit confirmation/);
+    await eventually(() => rows(file).length >= 3);
+    const records = rows(file);
+    const ask = records.find((r) => r.host === "pi" && r.event === "decision");
+    assert.equal(ask.trigger, "reviewer_ask");
+    assert.equal(ask.decision, "block");
+    assert.ok(records.some((r) => r.event === "observation" && r.id === ask.id && r.isError));
+    assert.ok(records.some((r) => r.host === "agy" && r.verdict === "ask" && r.decision === "force_ask"));
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+  }
+  for (const [, , , file] of destinations) assert.equal(rows(file).length, 3);
+  for (const file of histories) assert.deepEqual(readFileSync(file), old);
+});
+
 test("CLI print blocks on stderr and RPC needs a confirmed extension UI response", async () => {
   const flags = ["--model", "faux/faux-1", "--no-session"];
   const options = cliOptions;
@@ -480,16 +624,47 @@ test("CLI print blocks on stderr and RPC needs a confirmed extension UI response
     const lines = createInterface({ input: child.stdout });
     child.stdin.write(`${JSON.stringify({ type: "prompt", message: "Synthetic RPC prompt" })}\n`);
     let asked = false;
+    let completed;
+    let eof;
+    const start = performance.now();
     lines.on("line", (line) => {
       const event = JSON.parse(line);
       if (event.type === "extension_ui_request" && event.method === "confirm") {
         asked = true;
         child.stdin.write(`${JSON.stringify({ type: "extension_ui_response", id: event.id, confirmed })}\n`);
       }
-      if (event.type === "agent_end") child.stdin.end();
+      if (event.type === "tool_execution_end") completed = event;
+      if (event.type === "agent_end") {
+        eof = performance.now();
+        child.stdin.end();
+      }
     });
     await run;
     assert.equal(asked, true);
+    const elapsed = Math.round(performance.now() - start);
+    const eofToExit = Math.round(performance.now() - eof);
+    // The RPC process has exited. Both receipts must already be present.
+    const hash = createHash("sha256").update(completed.toolCallId).digest("hex");
+    const decisions = rows().filter((r) => r.toolCallHash === hash);
+    assert.equal(decisions.length, 1);
+    const [row] = decisions;
+    const observations = rows().filter((r) => r.event === "observation" && r.id === row.id);
+    assert.equal(observations.length, 1);
+    const [observation] = observations;
+    assert.equal(row.trigger, "reviewer_ask");
+    assert.deepEqual(
+      [row.verdict, row.decision, row.confirmation, row.reason],
+      [
+        "ask",
+        confirmed ? "proceed" : "block",
+        confirmed ? "confirmed" : "not_confirmed",
+        "missing user authorization",
+      ],
+    );
+    assert.equal(observation.isError, !confirmed);
+    assert.equal(observation.durationMs, completed.durationMs);
+    assert.equal("durationMs" in observation, confirmed);
+    console.log({ confirmed, elapsed, eofToExit, durationMs: observation.durationMs });
     assert.deepEqual(context().user_turns, []);
     assert.equal(existsSync(output), confirmed);
     if (confirmed) assert.equal(readFileSync(output, "utf8"), "ok");
@@ -652,14 +827,22 @@ test("a late affirmative answer after cancellation cannot write", async (t) => {
     "rpc",
   );
   decision = "ask";
-  faux.setResponses([
-    fauxAssistantMessage(fauxToolCall("write", { path: "cancelled-confirmation", content: "inert" })),
-    fauxAssistantMessage("done"),
-  ]);
+  const proposal = fauxToolCall("write", { path: "cancelled-confirmation", content: "inert" });
+  faux.setResponses([fauxAssistantMessage(proposal), fauxAssistantMessage("done")]);
   await other.prompt("Create the scratch fixture.");
   assert.equal(asked, true);
   assert.equal(cancelled, true);
   assert.equal(existsSync(resolve(cwd, "cancelled-confirmation")), false);
+  await eventually(() =>
+    rows().some(
+      (r) =>
+        r.toolCallHash === createHash("sha256").update(proposal.id).digest("hex") &&
+        r.confirmation === "confirmed" &&
+        r.cancelled &&
+        r.decision === "block" &&
+        r.verdict === "ask",
+    ),
+  );
 });
 
 test("interactive Pi requires a fresh answer in the terminal", async () => {
